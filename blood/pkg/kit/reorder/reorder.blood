@@ -104,15 +104,18 @@ const DRAG_THRESHOLD: f32 = 4.0
 @budget(max_heap_allocs: 0)
 pub fn DraggedItem.rect(h: DraggedItem) -> ui.Rect { ui.Rect.new(h.x - h.grab_x, h.y - h.grab_y, h.from.w, h.from.h) }
 
-@derive(Eq) pub struct DragSession {
-    priv item: Option<DraggedItem> = .None
+/// The node has the press, so it hears the button go up. A list watches its own press and gives `ui.NO_KEY`.
+@derive(Eq) priv enum DragPhase {
+    Idle
+    Dragging { item: DraggedItem, node: ui.Id }
     /// The button was released, and the next frame says over what.
-    priv is_dropped: bool = false
+    Dropped { item: DraggedItem, node: ui.Id }
     /// Escape put this item back, and the button is still down.
-    priv cancelled_id: Option<str> = .None
-    /// The node with the press. Without it nobody would hear the button go up. `ui.NO_KEY` for a source that
-    /// watches over its press itself, as a list does.
-    priv node: ui.Id = ui.NO_KEY
+    Reverted { id: str, node: ui.Id }
+}
+
+@derive(Eq) pub struct DragSession {
+    priv phase: DragPhase = .Idle
     /// When a list last scrolled under it.
     priv last_scroll_ns: u64 = 0
 }
@@ -133,21 +136,13 @@ pub fn DragSession.new() -> DragSession { DragSession {} }
 pub fn DragSession.on<Msg>(mut c: DragSession, move m: DragMsg, mut cmds: ui.Cmds<Msg>) {
     match move m {
         .Start { id, node, from, start_x, start_y, x, y } => {
-            c.is_dropped = false
-            c.cancelled_id = .None
-            c.node = node
-            c.item = .Some(DraggedItem { id: move id, from, grab_x: start_x - from.x, grab_y: start_y - from.y, x, y })
+            let item = DraggedItem { id: move id, from, grab_x: start_x - from.x, grab_y: start_y - from.y, x, y }
+            c.phase = .Dragging { item: move item, node }
         }
-        .Move { x, y } => c.move_to(x, y)
-        .Drop { x, y } => {
-            c.move_to(x, y)
-            c.is_dropped = c.item is .Some(_)
-        }
-        .Cancel => {
-            c.cancelled_id = .None
-            let _ = c.take_dropped()
-        }
-        .Revert => if c.take_dropped() is .Some(h) { c.cancelled_id = .Some(h.id) }
+        .Move { x, y } => c.move_to(x, y, false)
+        .Drop { x, y } => c.move_to(x, y, true)
+        .Cancel => c.phase = .Idle
+        .Revert => if c.take_item() is .Some((item, node)) { c.phase = .Reverted { id: item.id, node } }
         .AutoScroll { scroll, axis, offset, speed: pull, now } => {
             let since = now.saturating_sub(c.last_scroll_ns)
             c.last_scroll_ns = now
@@ -159,38 +154,59 @@ pub fn DragSession.on<Msg>(mut c: DragSession, move m: DragMsg, mut cmds: ui.Cmd
     }
 }
 priv const AUTOSCROLL_MAX_GAP_NS: u64 = 100_000_000
-priv fn DragSession.move_to(mut c: DragSession, x: f32, y: f32) {
-    if c.is_dropped { return }
-    let .Some(h) = std.mem.replace(mut c.item, .None) else { return }
-    c.item = .Some(DraggedItem { x, y, ..move h })
+priv fn DragSession.move_to(mut c: DragSession, x: f32, y: f32, drop: bool) {
+    c.phase = match move std.mem.replace(mut c.phase, DragPhase.Idle) {
+        .Dragging { item, node } => {
+            item.x = x
+            item.y = y
+            if drop { .Dropped { item: move item, node } } else { .Dragging { item: move item, node } }
+        }
+        .Idle => .Idle
+        .Dropped { item, node } => .Dropped { item: move item, node }
+        .Reverted { id, node } => .Reverted { id: move id, node }
+    }
 }
 
 /// What is under the pointer. It stays there for the frame after the drop, in which its place says where it went.
 pub fn DragSession.item(c: DragSession) -> Option<view DraggedItem> from { c } {
-    match c.item { .Some(h) => .Some(h), .None => .None }
+    match c.phase {
+        .Dragging { item, .. } | .Dropped { item, .. } => .Some(item)
+        .Idle | .Reverted { .. } => .None
+    }
 }
 /// Whether this is what is dragged, to leave its place empty while it is away.
 fn DragSession.is_dragging(c: DragSession, id: str) -> bool {
-    match c.item { .Some(h) => h.id == id, .None => false }
+    c.item() is .Some(h) && h.id == id
+}
+
+priv fn DragSession.take_item(mut c: DragSession) -> Option<(DraggedItem, ui.Id)> {
+    match move std.mem.replace(mut c.phase, DragPhase.Idle) {
+        .Dragging { item, node } | .Dropped { item, node } => .Some((move item, node))
+        .Idle => .None
+        .Reverted { id, node } => {
+            c.phase = .Reverted { id: move id, node }
+            .None
+        }
+    }
 }
 
 /// Ends the drag and gives what was dropped. Call it when an `on_drop` message comes. `.None`: it was cancelled, or
 /// another place was first.
 pub fn DragSession.take_dropped(mut c: DragSession) -> Option<DraggedItem> {
-    c.is_dropped = false
-    std.mem.replace(mut c.item, .None)
+    let (item, _) = c.take_item()?
+    .Some(move item)
 }
 
 /// The box `id` if something is dragged over it.
 fn DragSession.hover_rect<Msg>(c: DragSession, mut v: ui.View<Msg>, id: ui.Id) -> Option<ui.Rect> {
-    let .Some(h) = c.item else { return .None }
+    let h = c.item() ?? return .None
     let .Some(place) = v.place_of(id) else { return .None }
     if place.seen.contains(h.x, h.y) { .Some(place.rect) } else { .None }
 }
 
 /// Sends `msg` if it was dropped. For the place that `hover_rect` said it is over.
 pub fn DragSession.on_drop<Msg>(c: DragSession, mut v: ui.View<Msg>, move msg: Msg) {
-    if c.is_dropped { v.tell(move msg) }
+    if c.phase is .Dropped { .. } { v.tell(move msg) }
 }
 
 /// Sends `msg` if it was dropped in none of the places, and lets Escape put it back. Draw it after them all.
@@ -198,14 +214,17 @@ pub fn DragSession.on_drop<Msg>(c: DragSession, mut v: ui.View<Msg>, move msg: M
 pub fn DragSession.on_drop_outside<Msg>(
     c: DragSession, mut v: ui.View<Msg>, move msg: Msg, send: (move DragMsg) -> Msg
 ) {
-    if c.item is .None && c.cancelled_id is .None { return }
-    let is_over = if c.node == ui.NO_KEY { c.item is .None } else { !v.is_held(c.node) }
-    if !c.is_dropped && is_over {
+    let node = match c.phase {
+        .Idle => return
+        .Dragging { node, .. } | .Dropped { node, .. } | .Reverted { node, .. } => node
+    }
+    let is_over = if node == ui.NO_KEY { c.phase is .Reverted { .. } } else { !v.is_held(node) }
+    if is_over && !(c.phase is .Dropped { .. }) {
         v.tell(send(.Cancel))
         return
     }
     // First, because a terminal with the keyboard would take Escape for itself.
-    if c.item is .Some(_) { v.key_first(.Escape, ui.Mods {}, send(.Revert)) }
+    if c.item() is .Some(_) { v.key_first(.Escape, ui.Mods {}, send(.Revert)) }
     c.on_drop(mut v, move msg)
 }
 
@@ -214,7 +233,7 @@ pub fn DragSession.on_drop_outside<Msg>(
 fn DragSession.auto_scroll<Msg>(
     c: DragSession, mut v: ui.View<Msg>, scroll: ui.Id, inner: ui.Id, axis: Axis, send: (move DragMsg) -> Msg
 ) {
-    let .Some(h) = c.item else { return }
+    let h = c.item() ?? return
     let .Some(view) = v.place_of(scroll) else { return }
     let .Some(all) = v.place_of(inner) else { return }
     let (r, a) = (view.rect, all.rect)
@@ -241,7 +260,7 @@ pub fn draggable<Msg: std.Clone>(
         if c.drag_msg(node, id, e) is .Some(m) { return .Some(send(move m)) }
         let acts = match action {
             .Press(_) => e.kind is .Start
-            .Click(_) => e.kind is .End && !c.is_dragging(id) && !c.was_cancelled(id) && e.rect.contains(e.x, e.y)
+            .Click(_) => e.kind is .End && e.rect.contains(e.x, e.y)
             .Nothing => false
         }
         if !acts { return .None }
@@ -249,13 +268,10 @@ pub fn draggable<Msg: std.Clone>(
     })
 }
 
-priv fn DragSession.was_cancelled(c: DragSession, id: str) -> bool {
-    match c.cancelled_id { .Some(s) => s == id, .None => false }
-}
 /// What a move of the pointer means for the drag of `id`.
 priv fn DragSession.drag_msg(c: DragSession, node: ui.Id, id: str, e: ui.DragEvent) -> Option<DragMsg> {
     let is_dragging = c.is_dragging(id)
-    let was_cancelled = c.was_cancelled(id)
+    let was_cancelled = c.phase is .Reverted { id: reverted, .. } && reverted == id
     match e.kind {
         .Start => .None
         .Move => if is_dragging {
