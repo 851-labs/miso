@@ -2,13 +2,15 @@
 /// nothing from the disk, since the others wait for it.
 namespace miso_text.server.search
 
+priv enum LatestRequest {
+    Stopped(core.RequestId)
+    StopPending(core.RequestId)
+    Pending { request_id: core.RequestId, search: miso_text.protocol.search.SearchRequest, has_told_change: bool }
+    /// The worker has the editor buffers. The watch can still report a change after Finished.
+    Taken { request_id: core.RequestId, root: str, has_told_change: bool }
+}
 struct ServerState {
-    /// The worker takes ownership of editor buffers. Only the request ID and root stay for cancellation and watches.
-    pending: Option<miso_text.protocol.search.Request> = .None
-    latest_id: core.RequestId = core.RequestId.new(0)
-    latest_root: Option<str> = .None
-    /// The newest search knows already that something changed.
-    has_told_change: bool = false
+    latest: LatestRequest
     /// The real path of the project whose changes are noticed, or nothing.
     root: str = ""
     /// The same folder in the words of the request that it was resolved for.
@@ -22,20 +24,48 @@ struct ServerState {
 }
 fn ServerState.new() -> ServerState {
     ServerState {
+        latest: .Stopped(.new(0))
         folders: std.BTreeSet.new<str>(), ignored_folders: std.BTreeSet.new<str>()
     }
 }
 fn ServerState.set_request(mut s: ServerState, move request: miso_text.protocol.search.Request) {
-    s.latest_id = request.request_id
-    s.latest_root = match request.body { .Search(r) => .Some(r.root.clone()), .Stop => .None }
-    s.pending = .Some(move request)
-    s.has_told_change = false
+    let request_id = request.request_id
+    s.latest = match move request.body {
+        .Stop => .StopPending(request_id)
+        .Search(search) => .Pending { request_id, search: move search, has_told_change: false }
+    }
+}
+fn ServerState.shutdown(mut s: ServerState) {
+    s.latest = .Stopped(.new(0))
 }
 fn ServerState.take_request(mut s: ServerState) -> Option<miso_text.protocol.search.Request> {
-    std.mem.replace(mut s.pending, .None)
+    match s.latest {
+        .Stopped(_) | .Taken { .. } => .None
+        .StopPending(request_id) => {
+            s.latest = .Stopped(request_id)
+            .Some(miso_text.protocol.search.Request { request_id, body: .Stop })
+        }
+        .Pending { request_id, search, has_told_change } => {
+            let next = LatestRequest.Taken { request_id, root: search.root.clone(), has_told_change }
+            let .Pending { search: job, .. } = move std.mem.replace(mut s.latest, move next) else { return .None }
+            .Some(miso_text.protocol.search.Request { request_id, body: .Search(move job) })
+        }
+    }
+}
+fn ServerState.latest_id(s: ServerState) -> core.RequestId {
+    match s.latest {
+        .Stopped(request_id) | .StopPending(request_id)
+        | .Pending { request_id, .. } | .Taken { request_id, .. } => request_id
+    }
 }
 /// Whether the newest request is about this folder too, so that a list of its files is of use.
-fn ServerState.is_about(s: ServerState, root: str) -> bool { s.latest_root is .Some(r) && r == root }
+fn ServerState.is_about(s: ServerState, root: str) -> bool {
+    match s.latest {
+        .Pending { search, .. } => search.root == root
+        .Taken { root: requested, .. } => requested == root
+        .Stopped(_) | .StopPending(_) => false
+    }
+}
 /// The same project can be opened through a link. Keep its watch and file list, and notify the newest search.
 fn ServerState.reuse_watch(mut s: ServerState, real: str, requested: str) -> bool {
     if s.root != real { return false }
@@ -79,12 +109,18 @@ fn ServerState.relevance(s: ServerState, change: fs.disk.Change) -> Relevance {
 fn ServerState.add_change(mut s: ServerState, root: str) -> Option<core.RequestId> {
     if s.root != root { return .None }
     s.change_count += 1
-    if s.has_told_change || !s.is_about(s.requested_root) { return .None }
-    s.has_told_change = true
-    .Some(s.latest_id)
+    if s.latest is .Pending { has_told_change: true, .. } | .Taken { has_told_change: true, .. } { return .None }
+    if !s.is_about(s.requested_root) { return .None }
+    s.latest = match move std.mem.replace(mut s.latest, .Stopped(.new(0))) {
+        .Pending { request_id, search, .. } => .Pending { request_id, search: move search, has_told_change: true }
+        .Taken { request_id, root, .. } => .Taken { request_id, root: move root, has_told_change: true }
+        .Stopped(id) => .Stopped(id)
+        .StopPending(id) => .StopPending(id)
+    }
+    .Some(s.latest_id())
 }
 
-priv fn search_in(root: str, id: u64) -> miso_text.protocol.search.Request {
+fn search_in(root: str, id: u64) -> miso_text.protocol.search.Request {
     miso_text.protocol.search.Request {
         request_id: .new(id)
         body: .Search(miso_text.protocol.search.SearchRequest { root: root.clone(), text: "a" })
@@ -94,9 +130,13 @@ test "a change is for the newest search of its project, once, and never for one 
     let s = ServerState.new()
     s.set_request(search_in("/link", 1))
     s.set_root("/a", "/link")
-    assert s.add_change("/a") == .Some(.new(1)) && s.add_change("/a") is .None
+    assert s.add_change("/a") == .Some(.new(1))
+    assert s.take_request() == .Some(search_in("/link", 1))
+    assert s.add_change("/a") is .None && s.change_count == 2
     s.set_request(search_in("/link", 2))
+    assert s.take_request() == .Some(search_in("/link", 2))
     assert s.add_change("/a") == .Some(.new(2))
+    assert s.add_change("/a") is .None
     // Another project was asked for, and nobody has begun with it.
     s.set_request(search_in("/b", 3))
     assert s.add_change("/a") is .None
@@ -128,5 +168,21 @@ test "only the newest request waits, and a search still follows its project afte
     assert s.take_request() == .Some(search_in("/b", 2)) && s.take_request() is .None
     assert s.is_about("/b") && !s.is_about("/a")
     s.set_request(miso_text.protocol.search.Request { request_id: .new(3), body: .Stop })
-    assert !s.is_about("/b") && s.latest_id == .new(3)
+    assert !s.is_about("/b") && s.latest_id() == .new(3)
+    assert s.take_request() == .Some(miso_text.protocol.search.Request { request_id: .new(3), body: .Stop })
+    assert s.take_request() is .None && s.latest_id() == .new(3) && !s.is_about("/b")
+}
+
+test "shutdown discards the search that still has the editor buffers" {
+    let s = ServerState.new()
+    s.set_root("/a", "/a")
+    s.set_request(miso_text.protocol.search.Request {
+        request_id: .new(1)
+        body: .Search(miso_text.protocol.search.SearchRequest {
+            root: "/a", text: "a", unsaved_texts: [miso_text.protocol.search.UnsavedText { path: "one", text: "a" }]
+        })
+    })
+    s.shutdown()
+    assert s.take_request() is .None && s.latest_id() == .new(0)
+    assert !s.is_about("/a") && s.add_change("/a") is .None
 }

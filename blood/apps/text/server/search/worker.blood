@@ -26,10 +26,7 @@ pub fn run_worker(
             let _ = search_signal.try_send(())
         }
         watch.stop()
-        state.with { mut s =>
-            s.set_request(miso_text.protocol.search.Request { request_id: .new(0), body: .Stop })
-            s.pending = .None
-        }
+        state.with { mut s => s.shutdown() }
         std.sync.Channel.close(search_signal)
         std.tasks.Task.join_ok(move watching)
         std.tasks.Task.cancel(move searching)
@@ -73,20 +70,33 @@ priv fn watch_changes(
     }
 }
 /// The files of the project, for as long as nothing changes in it.
-struct FileList { root: str = "", paths: Vec<str> = [], is_whole: bool = false, change_count: u64 = 0 }
+struct FileList { paths: Vec<str>, is_whole: bool, change_count: u64 }
+
+fn list_project_files(
+    real: str, git: git.GitProgram, limit: u64, change_count: u64, still_wanted: () -> bool from { still_wanted }
+) -> Option<FileList> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    // Another search of this project can arrive while list_files sorts the paths it had when it stopped.
+    let cancelled = false
+    let (paths, more) = fs.names.scan.list_files(real, git, limit) { =>
+        if !still_wanted() { cancelled = true }
+        !cancelled
+    }
+    if cancelled || !still_wanted() { return .None }
+    .Some(FileList { paths: move paths, is_whole: !more, change_count })
+}
 
 priv fn run_searches(
     watch: fs.disk.Watch, state: std.sync.Mutex<ServerState>, git: git.GitProgram
     search_signal: std.sync.Channel<()>
     responses: std.sync.Mutex<worker.SharedState<(), miso_text.protocol.search.Response>>
 ) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, worker.Wake, fs.disk.WatchCalls } {
-    let list = FileList {}
+    let list: Option<FileList> = .None
     while (try search_signal.recv()) is .Ok(_) {
         let request = state.with({ mut s => s.take_request() }) ?? continue
         let .Search(search) = move request.body else {
             watch.close()
             state.with { mut s => s.set_root("", "") }
-            list = FileList {}
+            list = .None
             continue
         }
         // Nothing is found in a folder that is gone.
@@ -94,7 +104,7 @@ priv fn run_searches(
         if !state.with({ mut s => s.reuse_watch(real, search.root) }) {
             watch.close()
             state.with { mut s => s.set_root(real, search.root) }
-            list = FileList {}
+            list = .None
             // Before anything is read, so that no change is missed. Without it the results are those of now.
             if !real.is_empty() { let _ = watch.open([real.clone()]) }
         }
@@ -103,16 +113,17 @@ priv fn run_searches(
             continue
         }
         let change_count = state.with { s => s.change_count }
-        let is_new_list = list.root != real || list.change_count != change_count
+        let is_new_list = !(list is .Some(files) && files.change_count == change_count)
         if is_new_list {
-            let (paths, more) = fs.names.scan.list_files(
-                real, git, miso_text.protocol.search.MAX_FILES
-            ) { => state.with({ s => s.is_about(search.root) }) }
-            if !state.with({ s => s.is_about(search.root) }) { continue }
-            state.with { mut s => s.set_folders(paths) }
-            list = FileList { root: real.clone(), paths: move paths, is_whole: !more, change_count }
+            let found = list_project_files(
+                real, git, miso_text.protocol.search.MAX_FILES, change_count
+                { => state.with({ s => s.is_about(search.root) }) }
+            ) ?? continue
+            state.with { mut s => s.set_folders(found.paths) }
+            list = .Some(move found)
         }
-        search_files(state, request.request_id, move search, list, responses)
+        let .Some(files) = list else { continue }
+        search_files(state, request.request_id, move search, real, files, responses)
         // It looks at each folder, so it comes after the matches.
         if is_new_list {
             let folders = state.with { s => s.folders.to_vec_cloned() }
