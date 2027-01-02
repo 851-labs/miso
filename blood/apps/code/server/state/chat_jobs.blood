@@ -4,16 +4,20 @@ namespace miso_code.server.state
 /// Limit for requests from windows. Server cleanup and discovery still get through when the queue is full.
 priv const MAX_CHAT_JOBS: u64 = 64
 
-pub struct ChatJob { pub client_slot: u64, pub client_id: u64, pub body: ChatJobBody }
-pub enum ChatJobBody {
+@derive(Copy) pub struct JobClient { pub slot: u64, pub id: u64 }
+pub enum ClientJob {
     ListBranches(str)
     CheckOut { request_id: core.RequestId, chat: miso_code.protocol.chats.NewChat }
+    TestAgent { request_id: core.RequestId, agent: miso_code.protocol.chats.AcpAgent }
+}
+pub enum ChatJob {
+    Client { client: JobClient, job: ClientJob }
     /// Worktrees and agent sessions left by deleted chats.
     CleanUp(Cleanup)
     /// Looks for the programs of the agents that the person added.
     FindAddedAgents
-    TestAgent { request_id: core.RequestId, agent: miso_code.protocol.chats.AcpAgent }
 }
+priv fn ChatJob.is_change(q: ChatJob) -> bool { !(q is .Client { job: .ListBranches(_), .. }) }
 
 /// Windows can abandon reads and tests. Checkouts, cleanups and discovery belong to the server.
 struct ChatJobQueue {
@@ -23,87 +27,109 @@ struct ChatJobQueue {
     deleted_chats: Vec<DeletedChat> = []
 }
 fn ChatJobQueue.has_changes(queue: ChatJobQueue) -> bool {
-    queue.running_changes > 0 || !queue.deleted_chats.is_empty()
-        || queue.pending.any({ q => !(q.body is .ListBranches(_)) })
+    queue.running_changes > 0 || !queue.deleted_chats.is_empty() || queue.pending.any({ q => q.is_change() })
 }
 fn ChatJobQueue.remove_client(mut queue: ChatJobQueue, client_slot: u64) {
     queue.pending.retain { q =>
-        q.client_slot != client_slot || match q.body {
-            .CheckOut { .. } | .CleanUp(_) | .FindAddedAgents => true
-            .ListBranches(_) | .TestAgent { .. } => false
-        }
+        let .Client { client, job } = q else { return true }
+        client.slot != client_slot || job is .CheckOut { .. }
     }
 }
 /// Replace a pending lookup before applying the limit. Its existing wakeup covers the new folder.
 fn ChatJobQueue.list_branches(mut queue: ChatJobQueue, client: Client, folder: str) -> RequestWake {
     for q in mut queue.pending {
-        if q.client_id == client.client_id && q.body is .ListBranches(_) {
-            q.body = .ListBranches(folder.clone())
+        if q is .Client { client: sender, job: .ListBranches(_) } && sender.id == client.client_id {
+            q = .Client { client: sender, job: .ListBranches(folder.clone()) }
             return .None
         }
     }
     if queue.add(client, .ListBranches(folder.clone())) { .ChatJobs } else { .None }
 }
-priv fn ChatJobQueue.add(mut queue: ChatJobQueue, client: Client, move body: ChatJobBody) -> bool {
+priv fn ChatJobQueue.add(mut queue: ChatJobQueue, client: Client, move job: ClientJob) -> bool {
     if queue.pending.len() >= MAX_CHAT_JOBS { return false }
-    queue.pending.push(ChatJob { client_slot: client.client_slot, client_id: client.client_id, body: move body })
+    queue.pending.push(.Client { client: .{ slot: client.client_slot, id: client.client_id }, job: move job })
     true
 }
 /// The worker reads the latest settings when it starts. One pending lookup covers every edit, even at capacity.
 fn ChatJobQueue.find_added_agents(mut queue: ChatJobQueue) -> bool {
-    if queue.pending.any({ q => q.body is .FindAddedAgents }) { return false }
-    queue.pending.push(ChatJob { client_slot: MAX_CLIENTS, client_id: 0, body: .FindAddedAgents })
+    if queue.pending.any({ q => q is .FindAddedAgents }) { return false }
+    queue.pending.push(.FindAddedAgents)
     true
 }
-fn ServerState.add_chat_job(mut r: ServerState, client_slot: u64, move body: ChatJobBody) -> bool {
+fn ServerState.add_chat_job(mut r: ServerState, client_slot: u64, move job: ClientJob) -> bool {
     let i = r.clients.find_index({ s => s.client_slot == client_slot }) ?? return false
-    r.chat_jobs.add(r.clients[i], move body)
+    r.chat_jobs.add(r.clients[i], move job)
 }
 fn ChatJobQueue.next(mut queue: ChatJobQueue) -> Option<ChatJob> {
     let q = queue.pending.try_remove(0) ?? return .None
-    if !(q.body is .ListBranches(_)) { queue.running_changes += 1 }
+    if q.is_change() { queue.running_changes += 1 }
     .Some(move q)
 }
-/// A change counts until `finish_checkout` or `finish_chat_change`.
-pub fn next_chat_job(server: std.sync.Mutex<ServerState>) -> Option<(ChatJob, Vec<str>)> {
-    server.with { mut r =>
-        let q = r.chat_jobs.next() ?? return .None
-        .Some((move q, r.catalog.env.clone()))
+priv const IN_USE_TEXT: str =
+    "An agent works in this folder now, so its branch has to stay. Wait for it, or use a worktree."
+priv enum ChatJobStart { Empty, Run(ChatJob, Vec<str>), Refused(Dispatch) }
+
+/// Take one wakeup's job. Reserve the folder before Git runs, or answer the request here.
+pub fn next_chat_job(server: std.sync.Mutex<ServerState>) -> Option<(ChatJob, Vec<str>)> needs { Signals } {
+    let start: ChatJobStart = server.with { mut r =>
+        let q = r.chat_jobs.next() ?? return .Empty
+        if q is .Client { client, job: .CheckOut { request_id, chat } } && chat.checkout is .Switch(_) {
+            let switching = r.turns.is_switching_branch(chat.folder)
+            if switching || r.turns.has_running_agent(chat.folder) {
+                r.chat_jobs.running_changes -= 1
+                if r.is_connected(client.slot, client.id) {
+                    let reason = if switching {
+                        "Another chat is switching branches in this folder. Try again in a moment."
+                    } else { IN_USE_TEXT }
+                    r.all_chats.refuse_request(client.slot, request_id, reason)
+                }
+                return .Refused(r.schedule_jobs())
+            }
+            r.turns.switching_branches.push(chat.folder.clone())
+        }
+        .Run(move q, r.catalog.env.clone())
+    }
+    match move start {
+        .Empty => .None
+        .Run(job, env) => .Some((move job, move env))
+        .Refused(wake) => {
+            wake.notify_workers()
+            .None
+        }
     }
 }
 pub fn send_branches(
-    server: std.sync.Mutex<ServerState>, q: ChatJob, move branches: miso_code.protocol.chats.ProjectBranches
+    server: std.sync.Mutex<ServerState>, client: JobClient, move branches: miso_code.protocol.chats.ProjectBranches
 ) needs { Signals } {
     let replied = server.with { mut r =>
-        if !r.is_connected(q.client_slot, q.client_id) { return false }
-        r.all_chats.send_branches(q.client_slot, move branches)
+        if !r.is_connected(client.slot, client.id) { return false }
+        r.all_chats.send_branches(client.slot, move branches)
         true
     }
-    if replied { Signals.notify_client(q.client_slot) }
-}
-/// Whether the branch of this folder can change, which would take the files from under an agent.
-pub fn has_running_agent(server: std.sync.Mutex<ServerState>, folder: str) -> bool {
-    server.with { r => r.turns.has_running_agent(folder) }
+    if replied { Signals.notify_client(client.slot) }
 }
 /// How a new chat can begin, or why it can't.
 pub enum CheckoutResult {
     Ready { chat: miso_code.protocol.chats.NewChat, project: str, note: str }, Refused(str)
 }
 pub fn finish_checkout(
-    server: std.sync.Mutex<ServerState>, q: ChatJob, result: CheckoutResult
+    server: std.sync.Mutex<ServerState>, client: JobClient, request_id: core.RequestId
+    requested: miso_code.protocol.chats.NewChat, result: CheckoutResult
 ) needs { std.sys.Clock, Signals } {
-    let .CheckOut { request_id, .. } = q.body else { return }
     let now = now_seconds()
-    server.with { mut r =>
+    let wake = server.with { mut r =>
         r.chat_jobs.running_changes -= 1
+        if requested.checkout is .Switch(_) { r.turns.switching_branches.retain { f => f != requested.folder } }
         // Another window can have the slot by now. A chat begins also when nobody hears of it.
-        let client_slot = if r.is_connected(q.client_slot, q.client_id) { q.client_slot } else { MAX_CLIENTS }
+        let client_slot = if r.is_connected(client.slot, client.id) { client.slot } else { MAX_CLIENTS }
         match result {
             .Ready { chat, project, note } => r.all_chats.start_new_chat(
                 client_slot, request_id, chat, now, project: project.clone(), note: note.clone()
             )
             .Refused(reason) => r.all_chats.refuse_request(client_slot, request_id, reason)
         }
+        // A second switch must see the new turn before it can take the folder.
+        r.schedule_jobs()
     }
-    dispatch(server)
+    wake.notify_workers()
 }

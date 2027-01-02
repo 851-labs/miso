@@ -97,7 +97,7 @@ test "full chat and file queues leave each other and the watch list independent"
     assert route(mut r, .ListBranches("/project")) == .None
     for _ in 0..MAX_FILE_REQUESTS { assert route(mut r, .Files(.Read("/project/a"))) == .FileRequests }
     assert route(mut r, .Files(.Watch(miso_code.protocol.files.WatchedPaths {}))) == .WatchList
-    assert r.chat_jobs.next() is .Some(q) && q.body is .TestAgent { .. }
+    assert r.chat_jobs.next() is .Some(q) && q is .Client { job: .TestAgent { .. }, .. }
     assert route(mut r, .ListBranches("/project")) == .ChatJobs
     assert r.file_requests.len() == MAX_FILE_REQUESTS
 }
@@ -110,9 +110,9 @@ test "an agent test wakes the worker or its caller, a change reaches every windo
     assert r.take_messages(4).any({ m => m is .AcpAgentTested { state: .Failed(_), .. } })
     r.catalog.discovered = true
     assert route(mut r, .ChangeAcpAgents(.Test(agent.clone()))) == .ChatJobs
-    assert r.chat_jobs.pending[0].body is .TestAgent { request_id, .. } && request_id == .new(7)
+    assert r.chat_jobs.pending[0] is .Client { job: .TestAgent { request_id, .. }, .. } && request_id == .new(7)
     assert route(mut r, .ChangeAcpAgents(.Save(agent.clone()))) == .ChatJobsThenDispatch
-    assert r.chat_jobs.pending[1].body is .FindAddedAgents
+    assert r.chat_jobs.pending[1] is .FindAddedAgents
     while r.add_chat_job(4, .TestAgent { request_id: .new(8), agent: agent.clone() }) {}
     assert route(mut r, .ListBranches("/project")) == .None
     assert route(mut r, .ChangeAcpAgents(.Test(agent))) == .Client
@@ -156,7 +156,7 @@ test "a pending branch lookup can change folders even at capacity without anothe
     while r.add_chat_job(4, .TestAgent { request_id: .new(8), agent: agent.clone() }) {}
     assert route(mut r, .ListBranches("/new")) == .None
     let q = r.chat_jobs.next() ?? fail std.NotFound {}
-    assert q.body is .ListBranches(folder) && folder == "/new"
+    assert q is .Client { job: .ListBranches(folder), .. } && folder == "/new"
     assert r.chat_jobs.running_changes == 0
 }
 
@@ -173,7 +173,7 @@ test "an agent saved after the first lookup began gets its program when discover
             assert next_chat_job(server) is .None
             set_harnesses(server, [], ["PATH=/tools"])
             let (job, env) = next_chat_job(server) ?? fail std.NotFound {}
-            assert job.body is .FindAddedAgents && env == ["PATH=/tools"]
+            assert job is .FindAddedAgents && env == ["PATH=/tools"]
             let saved = added_agents(server)[0].clone()
             set_added_programs(server, [(saved.clone(), .Some("/tools/test"))])
             finish_chat_change(server)
@@ -202,7 +202,7 @@ test "restoring an agent's command during discovery looks for its program again"
             assert route(mut r, .ChangeAcpAgents(.Save(saved.clone()))) == .Dispatch
         }
         set_harnesses(server, [], ["PATH=/tools"], found)
-        assert next_chat_job(server) is .Some((job, _)) && job.body is .FindAddedAgents
+        assert next_chat_job(server) is .Some((job, _)) && job is .FindAddedAgents
     }
 }
 
@@ -230,7 +230,7 @@ test "a saved agent is discovered once even when the queue fills and the sender 
     r.chat_jobs.remove_client(4)
     assert r.chat_jobs.pending.len() == 1 && r.chat_jobs.has_changes()
     let q = r.chat_jobs.next() ?? fail std.NotFound {}
-    assert q.body is .FindAddedAgents && r.chat_jobs.has_changes()
+    assert q is .FindAddedAgents && r.chat_jobs.has_changes()
     assert r.chat_jobs.find_added_agents()
 }
 
@@ -255,4 +255,62 @@ test "shutdown waits for running undo and redo after the last window leaves" {
     assert !can_exit_after_save(server, false) && !can_exit_after_save(server, true)
     assert server.with({ mut r => r.finish_change_request(undo, .Undone { done: ["f"], skipped: [] }) }) == .None
     assert can_exit_after_save(server, false) && can_exit_after_save(server, true)
+}
+
+test "a checkout and cleanup survive a disconnect, but reads, tests and replies do not" {
+    provide { std.sys.Clock.Test, RecordedSignals(std.sync.Shared.new_mutex<Vec<u64>>([])) } {
+        let server = std.sync.Mutex.new(ServerState {})
+        defer close(move server)
+        set_harnesses(server, [
+            miso_code.protocol.chats.InstalledHarness { harness: .Codex, program: .Some("/codex") }
+        ], [])
+        add_client(server, 4)
+        let how = miso_code.protocol.chats.NewChat {
+            harness: .Codex, folder: "/w", text: "Hi", checkout: .Switch("lamp")
+        }
+        let agent = miso_code.protocol.chats.AcpAgent { id: .{ number: 0 }, title: "Test", program: "test" }
+        handle_request(server, 4, .{ request_id: .new(1), body: .ListBranches("/w") })
+        handle_request(server, 4, .{ request_id: .new(2), body: .ChangeAcpAgents(.Test(agent)) })
+        handle_request(server, 4, .{ request_id: .new(3), body: .Start(how) })
+        server.with { mut r => r.clean_up_later(["/old"], []) }
+        dispatch(server)
+        remove_client(server, 4)
+        add_client(server, 4)
+        let (q, _) = next_chat_job(server) ?? fail std.NotFound {}
+        let .Client { client, job: .CheckOut { request_id, chat } } = q else { fail std.NotFound {} }
+        finish_checkout(server, client, request_id, chat, .Ready { chat: chat.clone(), project: "", note: "" })
+        assert take_agent_job(server) is .Some(.Turn(t)) && t.request.folder == "/w"
+        assert !take_messages(server, 4).1.any({ m => m is .Started { .. } })
+        assert next_chat_job(server) is .Some((.CleanUp(left), _)) && left.folder == "/old"
+        finish_chat_change(server)
+        assert next_chat_job(server) is .None && server.with({ r => !r.chat_jobs.has_changes() })
+    }
+}
+
+test "a branch switch holds overlapping turns and excludes another switch until Git finishes" {
+    provide { std.sys.Clock.Test, RecordedSignals(std.sync.Shared.new_mutex<Vec<u64>>([])) } {
+        let server = std.sync.Mutex.new(ServerState {})
+        defer close(move server)
+        set_harnesses(server, [
+            miso_code.protocol.chats.InstalledHarness { harness: .Codex, program: .Some("/codex") }
+        ], [])
+        add_client(server, 4)
+        add_client(server, 5)
+        let how = miso_code.protocol.chats.NewChat { harness: .Codex, folder: "/w", text: "Hi" }
+        let switch = miso_code.protocol.chats.NewChat { checkout: .Switch("lamp"), ..how.clone() }
+        handle_request(server, 4, .{ request_id: .new(1), body: .Start(switch.clone()) })
+        let (q, _) = next_chat_job(server) ?? fail std.NotFound {}
+        handle_request(server, 5, .{ request_id: .new(2), body: .Start(how.clone()) })
+        assert take_agent_job(server) is .None
+        handle_request(server, 5, .{ request_id: .new(3), body: .Start(switch) })
+        assert next_chat_job(server) is .None
+        assert take_messages(server, 5).1.any({ m => m is .Refused { request_id, .. } && request_id == .new(3) })
+        how.folder = "/other"
+        handle_request(server, 5, .{ request_id: .new(4), body: .Start(how) })
+        assert take_agent_job(server) is .Some(.Turn(t)) && t.request.folder == "/other"
+        let .Client { client, job: .CheckOut { request_id, chat } } = q else { fail std.NotFound {} }
+        finish_checkout(server, client, request_id, chat, .Refused("Git failed."))
+        assert take_agent_job(server) is .Some(.Turn(t)) && t.request.folder == "/w"
+        assert server.with { r => !r.chat_jobs.has_changes() }
+    }
 }
