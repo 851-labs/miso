@@ -1,0 +1,1 @@
+- Switching tabs in the side panel now ignores late clicks and key presses from closed tabs. A delayed Show Preview click can no longer change a different file.
