@@ -33,7 +33,7 @@ changed=$(git diff --name-only --relative "$base" HEAD -- 'apps/*.blood' 'pkg/*.
 if [ -z "$changed$live" ]; then run ./b check-push; echo "ok: types and style"; exit 0; fi
 # No path of ours has a space.
 tests=
-if [ -n "$changed" ]; then tests=$(sh scripts/tool.sh test_all --select $changed); fi
+if [ -n "$changed" ]; then tests=$(sh scripts/tool.sh test_runner --select $changed); fi
 if [ -z "$tests$live" ]; then run ./b check-push; echo "ok: types and style. No tests ran"; exit 0; fi
 passed() { echo "$said" | grep -o 'passed=[0-9]*' | tail -1 | cut -d= -f2; }
 ordinary=0 real=0
