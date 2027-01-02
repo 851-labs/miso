@@ -1,0 +1,1 @@
+- If a window is too large to save, Miso Code restores the last window it could save when you reopen the app.
