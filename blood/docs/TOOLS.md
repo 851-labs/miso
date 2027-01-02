@@ -255,11 +255,15 @@ Everything is in milliseconds. `with_a_gap` in `frames` says how many frames had
 | --- | --- |
 | `first_frame_ms` | from the start of the program to its first frame |
 | `frame_p50_ms`, `frame_p95_ms` | CPU time of a frame over the whole script |
+| `draw_p95_ms`, `layout_p95_ms`, `present_p95_ms` | 95th percentile of CPU time in each frame phase |
+| `idle_frames` | median number of frames drawn in the 1.5 seconds after the script settles |
 | `open_ms`, `open_cpu_ms` | opening the large file or the long chat: until nothing moves, and the CPU time of its frames |
 | `type_`, `scroll_`, `stream_` | the same for the frames of these parts of the script |
 | `open_minstr`, `scroll_frame_minstr` | millions of instructions that the app ran for a part, or for each frame of it. They hardly change on a busy Mac |
 | `memory_mb`, `memory_open_mb` | the app with its servers, at rest after its start, and with that open |
 | `size_mb` | the programs that `scripts/bundle.sh` packs, before they are signed |
+
+Each measured run must reach every mark in order, draw at least one frame for each interaction and settle. An incomplete run fails before it can become a baseline. Idle frames catch repeated redraws after the interaction. The comparison allows up to three extra frames or a 50% increase, whichever is larger.
 
 It refuses to measure while other programs keep the Mac busy. `--busy` goes on anyway, and then compares only instructions, memory and size. While it measures, it keeps three cores busy itself, because the cores of an idle Mac run slowly. It only compares numbers from Macs with the same chip. `tools/speed/metrics.blood` has the limits and how they were found.
 
