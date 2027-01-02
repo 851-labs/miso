@@ -1,0 +1,1 @@
+- In Vim mode, canceling a Visual surround no longer makes `.` repeat the next change over the canceled selection. Surrounding an empty block keeps the caret.
