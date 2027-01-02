@@ -282,3 +282,62 @@ priv fn wait_for_story(
         }
     }
 }
+@tag("live") test "a turn that the agent begins itself needs no folder, and ends its program if it can't be saved" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, miso_code.server.state.Signals.Channels, miso_code.server.images.ImageCalls
+        miso_code.server.agent_process.TestLauncher
+    } {
+        for can_save in [true, false] {
+            let dir = std.r#test.TempDir.with_prefix("miso-code")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let root = std.sys.Fs.resolve(dir.path())?
+            let test_turn = create_staying_turn(root)?
+            std.sys.Fs.create_dir("$root/project")?
+            let new_chat = miso_code.protocol.chats.NewChat {
+                folder: "$root/project", text: "Serve", ..test_turn.new_chat.clone()
+            }
+            let server = std.sync.Mutex.new(miso_code.server.state.ServerState.new([]))
+            defer miso_code.server.state.close(move server)
+            let writer = std.sync.Mutex.new(ChatWriter.new(root))
+            defer close_writer(move writer)
+            scope {
+                let supervisors = fork { while miso_code.server.agent_process.supervise_next() {} }
+                defer std.tasks.Task.cancel(move supervisors)
+                defer end_programs(root)
+                let running = fork { run_turns(server, writer, "/nobody") }
+                defer std.tasks.Task.cancel(move running)
+                miso_code.server.state.set_harnesses(server, test_turn.installed_harnesses(), test_turn.env)
+                miso_code.server.state.add_client(server, 0)
+                miso_code.server.state.handle_request(server, 0, asked(1, .Start(new_chat)))
+                assert wait_for_story(server, 2)? == ["> Serve", "Answer 1."]
+                let chat = kept_of(server)?.chat.clone()
+                let chats = miso_code.server.storage.chats_folder(root)
+                if can_save { std.sys.Fs.rename("$root/project", "$root/moved")? } else {
+                    std.sys.Fs.rename(chats, "$chats-away")?
+                    std.sys.Fs.write(chats, [])?
+                }
+                std.sys.Fs.write(if can_save { "$root/moved/finish" } else { "$root/project/finish" }, [])?
+                let _ = hear(server, { c => c.status is .Working })?
+                let _ = hear(server, { c => !(c.status is .Working) })?
+                // Another round would come at once.
+                for _ in 0..40 { pause() }
+                let kept = kept_of(server)?
+                assert kept.chat.background_tasks.is_empty()
+                let last_turn = kept.entries[2].turn.clone()
+                if can_save {
+                    assert story(kept) == ["> Serve", "Answer 1.", "(Background work finished)", "It has ended."]
+                    assert last_turn is .Some(t) && t.outcome is .Completed
+                    continue
+                }
+                assert story(kept) == ["> Serve", "Answer 1.", "(Background work finished)"]
+                assert kept.chat.status is .Failed && kept.failure is .Some(f) && f.failure_text().contains("saved")
+                assert kept.background_process is .None && miso_code.server.state.open_agent_count(server) == 0
+                std.sys.Fs.remove(chats)?
+                std.sys.Fs.rename("$chats-away", chats)?
+                miso_code.server.state.handle_request(server, 0, more(chat, "Again"))
+                let after = wait_for_story(server, 5)?
+                assert after[3..].to_vec() == ["> Again", "Answer 1."] && line_count("$root/project/starts") == 2
+            }
+        }
+    }
+}
