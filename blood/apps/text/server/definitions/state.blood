@@ -3,25 +3,37 @@
 namespace miso_text.server.definitions
 
 struct ServerState {
-    /// The real path of the project's folder, or nothing.
-    root: str = ""
+    project: ProjectRead
     /// Counts the projects that were opened. What a task began for another one is of no use.
     generation: u64 = 0
     index: symbols.ProjectIndex
-    is_reading: bool = false
     files: std.BTreeMap<str, FileStat>
     omission: Omission = .Nothing
     /// The folders of the files, by their paths in the project.
     folders: std.BTreeSet<str>
     /// Folders that git leaves out, such as those of a build. Changes in them mean nothing.
     ignored_folders: std.BTreeSet<str>
-    /// Requests whose definition may be in a file that isn't read yet.
-    waiting_requests: Vec<miso_text.protocol.definitions.Request> = []
     /// What to read next. No task has begun with it.
     next_scan: Option<ScanTask> = .None
-    /// The last request for references, and the request itself until a task begins with it.
-    latest_search_id: core.RequestId = core.RequestId.new(0)
-    pending_search: Option<miso_text.protocol.definitions.Request> = .None
+    search: ReferenceSearch = .None
+}
+priv enum ProjectRead {
+    Closed
+    /// The definition may be in a file that isn't read yet.
+    Reading { root: str, waiting: Vec<DefinitionRequest> }
+    Ready(str)
+}
+@derive(Eq) struct DefinitionRequest { request_id: core.RequestId, at: miso_text.protocol.definitions.TextOffset }
+struct ReferenceRequest {
+    request_id: core.RequestId
+    word: str
+    definition: miso_text.protocol.definitions.Location
+}
+priv enum ReferenceSearch {
+    None
+    Pending(ReferenceRequest)
+    /// A task has the request. It checks the number before searching each file.
+    Taken(core.RequestId)
 }
 /// What the last scan of the project left out.
 @derive(Copy, Eq) enum Omission {
@@ -40,15 +52,60 @@ const MAX_CHANGED_FOLDERS: u64 = 1000
 
 fn ServerState.new(root: str, generation: u64) -> ServerState {
     ServerState {
-        root: root.clone(), generation, index: .new(), is_reading: !root.is_empty()
+        project: if root.is_empty() { .Closed } else { .Reading { root: root.clone(), waiting: [] } }
+        generation, index: .new()
         files: std.BTreeMap.new<str, FileStat>()
         folders: std.BTreeSet.new<str>(), ignored_folders: std.BTreeSet.new<str>()
     }
 }
+fn ServerState.open_project(mut r: ServerState, root: str) {
+    r = ServerState.new(root, r.generation + 1)
+}
+/// The real path of the project's folder, or nothing.
+fn ServerState.root(r: ServerState) -> view str {
+    match r.project { .Closed => "", .Reading { root, .. } | .Ready(root) => root }
+}
+/// Only the first scan that listed the files releases the lookups that waited for them.
+fn ServerState.finish_initial_read(mut r: ServerState, generation: u64) -> Vec<DefinitionRequest> {
+    if r.generation != generation { return [] }
+    match move std.mem.replace(mut r.project, .Closed) {
+        .Closed => []
+        .Ready(root) => {
+            r.project = .Ready(move root)
+            []
+        }
+        .Reading { root, waiting } => {
+            r.project = .Ready(move root)
+            move waiting
+        }
+    }
+}
+fn ServerState.request_references(mut r: ServerState, move request: ReferenceRequest) {
+    r.search = .Pending(move request)
+}
+/// A local has all its references in its own file. The rest wait for the first scan.
+fn ServerState.take_reference_search(mut r: ServerState) -> Option<ReferenceRequest> {
+    let .Pending(request) = r.search else { return .None }
+    if r.project is .Reading { .. } && request.definition.kind != .Local { return .None }
+    let id = request.request_id
+    let .Pending(next) = move std.mem.replace(mut r.search, .Taken(id)) else { return .None }
+    .Some(move next)
+}
+fn ServerState.references_in(
+    r: ServerState, request: ReferenceRequest, path: str, words: str
+) -> Option<Vec<miso_text.protocol.definitions.Location>> {
+    let latest = match r.search {
+        .None => return .None
+        .Pending(next) => next.request_id
+        .Taken(id) => id
+    }
+    if latest != request.request_id { return .None }
+    .Some(r.index.references_in(path, request.word, request.definition, words.clone()))
+}
 /// Where the project has files, by the real paths.
 fn ServerState.real_folders(r: ServerState) -> Vec<str> {
     let all = r.folders.to_vec_cloned()
-    [if folder.is_empty() { r.root.clone() } else { std.path.join(r.root, folder) } for folder in all]
+    [if folder.is_empty() { r.root().to_owned() } else { std.path.join(r.root(), folder) } for folder in all]
 }
 /// What is at a path. `Unreadable` says nothing about what is there, so whatever is known of it stays.
 @derive(Copy) enum StatResult { Found(FileStat), Missing, Unreadable }
@@ -113,11 +170,10 @@ fn ServerState.schedule_scan(mut r: ServerState, move changes: Option<fs.disk.Ch
 
 /// The response to a request, unless it has to wait for the rest of the project, or another project is open by now.
 fn find_definition(
-    state: std.sync.Mutex<ServerState>, request: miso_text.protocol.definitions.Request, generation: u64
+    state: std.sync.Mutex<ServerState>, request: DefinitionRequest, generation: u64
 ) -> Option<miso_text.protocol.definitions.Event> needs { std.sys.Fs } {
-    let .FindDefinition(at) = request.body else { return .None }
-    let (root, kept) = state.with { r => (r.root.clone(), r.index.unsaved_text(at.path)) }
-    let words = kept ?? read_text(root, at.path) ?? return .Some(.Outdated)
+    let (root, kept) = state.with { r => (r.root().to_owned(), r.index.unsaved_text(request.at.path)) }
+    let words = kept ?? read_text(root, request.at.path) ?? return .Some(.Outdated)
     let (event, texts) = state.with({ mut r => r.find_in_text(request, generation, words) })?
     .Some(
         symbols.add_line_text(move event, texts) { path => read_text(root, path) }
@@ -125,18 +181,18 @@ fn find_definition(
 }
 /// The definition without the text of its lines, and the texts that editors have of its files.
 priv fn ServerState.find_in_text(
-    mut r: ServerState, request: miso_text.protocol.definitions.Request, generation: u64, words: str
+    mut r: ServerState, request: DefinitionRequest, generation: u64, words: str
 ) -> Option<(miso_text.protocol.definitions.Event, Vec<(str, str)>)> {
-    let .FindDefinition(at) = request.body else { return .None }
     if r.generation != generation { return .None }
-    let (event, texts) = r.index.find_in_text(at, words.clone())
+    let (event, texts) = r.index.find_in_text(request.at, words.clone())
     // A local is what it is. All else could still be somewhere else as well.
-    let is_early = r.is_reading && event is .Definition(a) && !a.word.is_empty() && !a.is_definition
-        && !a.locations.any({ p => p.kind == .Local })
-    if is_early {
+    if r.project is .Reading { waiting, .. } && event is .Definition(a) && !a.word.is_empty() && !a.is_definition
+        && !a.locations.any({ p => p.kind == .Local }) {
         // Taking a request from the channel frees a slot even while the first scan is still running.
-        if r.waiting_requests.len() >= worker.MAX_QUEUED_JOBS { return .Some((.Busy, [])) }
-        r.waiting_requests.push(request.clone())
+        if waiting.len() >= worker.MAX_QUEUED_JOBS { return .Some((.Busy, [])) }
+        let .Reading { root, waiting: queue } = move std.mem.replace(mut r.project, .Closed) else { return .None }
+        queue.push(request.clone())
+        r.project = .Reading { root, waiting: move queue }
         return .None
     }
     .Some((move event, move texts))
@@ -147,7 +203,7 @@ fn clear_text(state: std.sync.Mutex<ServerState>, path: str) needs { std.sys.Fs 
         if !r.index.clear_text(path) { return .None }
         // Until the text is back, `scan_project` takes the file for one it doesn't know.
         let _ = r.files.remove(path)
-        .Some(r.root.clone())
+        .Some(r.root().to_owned())
     }
     let root = of ?? return
     let found: ReadResult = if miso_text.protocol.definitions.is_code(path) {
@@ -161,7 +217,7 @@ fn clear_text(state: std.sync.Mutex<ServerState>, path: str) needs { std.sys.Fs 
         // The scan was faster, and gets whatever changes after it.
         if r.files.contains(path) { return }
         if found is .Unreadable {
-            if !r.root.is_empty() { r.schedule_scan(.None) }
+            if !r.root().is_empty() { r.schedule_scan(.None) }
             return
         }
         if move sheet is .Some(s) {
@@ -172,8 +228,8 @@ fn clear_text(state: std.sync.Mutex<ServerState>, path: str) needs { std.sys.Fs 
 }
 /// Where a changed folder is in the project.
 fn ServerState.path_of(r: ServerState, folder: str) -> Option<str> {
-    let start = "${r.root}/"
-    if folder == r.root { .Some("") } else { std.Result.ok(try folder.strip_prefix(start)) }
+    let start = "${r.root()}/"
+    if folder == r.root() { .Some("") } else { std.Result.ok(try folder.strip_prefix(start)) }
 }
 /// Whether changes in these folders, by their real paths, can be about code.
 fn ServerState.has_code_in(r: ServerState, folders: [str]) -> bool {
