@@ -1,0 +1,1 @@
+- Codex and OpenCode start as you type even if the previous program is still closing after five minutes of inactivity.

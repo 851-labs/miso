@@ -1,6 +1,15 @@
 /// Which files differ from the last commit, and how the rows show it.
 namespace miso_text.client.sidebar.explorer
 
+@derive(Copy, Eq) enum ChangesRead {
+    Idle
+    Due
+    /// A message will end the pause before the next request.
+    Waiting
+    /// `again` if files changed since the request. Before the first frame, `asked_ns` is zero.
+    Reading { request_id: core.RequestId, asked_ns: u64, again: bool }
+}
+
 /// What git says, and the request for it. One runs at a time.
 struct ChangedFiles {
     /// By path. A new folder stands for all that is in it.
@@ -9,13 +18,8 @@ struct ChangedFiles {
     staged: std.BTreeSet<str> = std.BTreeSet.new<str>()
     /// Every folder with one of them somewhere in it.
     folders: std.BTreeSet<str> = std.BTreeSet.new<str>()
-    request: Option<core.RequestId> = .None
-    /// The answer may be another one than the last.
-    is_stale: bool = true
-    /// A message will ask for the next one.
-    has_timer: bool = false
-    /// When the running request began, and when the next one may. The time is 0 before the first frame of the window.
-    asked_ns: u64 = 0
+    read: ChangesRead = .Due
+    /// When the next request may begin.
     next_ns: u64 = 0
 }
 /// Programs often write many files after each other.
@@ -24,7 +28,13 @@ priv const MIN_PAUSE_MS: u64 = 500
 priv const PAUSE_PER_RUN: u64 = 4
 
 /// Files may differ from the last commit in another way now.
-pub fn State.mark_changes_stale(mut e: State) { e.changed_files.is_stale = true }
+pub fn State.mark_changes_stale(mut e: State) {
+    match e.changed_files.read {
+        .Idle => e.changed_files.read = .Due
+        .Reading { request_id, asked_ns, .. } => e.changed_files.read = .Reading { request_id, asked_ns, again: true }
+        .Due | .Waiting => {}
+    }
+}
 /// Asks which files changed, if nobody knows it, and not too often.
 pub fn State.request_changes(mut e: State, mut cmds: ui.Cmds<Msg>) needs { miso_text.protocol.project.ProjectReader } {
     e.changed_files.request_if_stale(mut cmds)
@@ -32,31 +42,32 @@ pub fn State.request_changes(mut e: State, mut cmds: ui.Cmds<Msg>) needs { miso_
 priv fn ChangedFiles.request_if_stale(mut c: ChangedFiles, mut cmds: ui.Cmds<Msg>) needs {
     miso_text.protocol.project.ProjectReader
 } {
-    if !c.is_stale || c.request is .Some(_) || c.has_timer { return }
+    if c.read != .Due { return }
     let now = cmds.now()
     if now < c.next_ns {
-        c.has_timer = true
+        c.read = .Waiting
         cmds.after(std.time.nanos(c.next_ns - now), .RequestChanges)
         return
     }
-    c.is_stale = false
-    c.asked_ns = now
-    c.request = .Some(miso_text.protocol.project.ProjectReader.changed_files())
+    let request_id = miso_text.protocol.project.ProjectReader.changed_files()
+    c.read = .Reading { request_id, asked_ns: now, again: false }
 }
-fn State.on_changes_response(mut e: State, event: miso_text.protocol.project.Event, now: u64) {
-    if e.changed_files.take_response(event, now) { e.show_statuses() }
+/// Returns whether the response was for the current request.
+fn State.on_changes_response(
+    mut e: State, request_id: core.RequestId, event: miso_text.protocol.project.Event, now: u64
+) -> bool {
+    let .Reading { request_id: own, asked_ns, again } = e.changed_files.read else { return false }
+    if own != request_id { return false }
+    e.changed_files.read = if again || event is .Failed { reason: .Busy, .. } { .Due } else { .Idle }
+    // The time of a frame may be a little behind the one of the request.
+    let run_ns = if asked_ns == 0 { 0 } else { now.saturating_sub(asked_ns) }
+    e.changed_files.next_ns = now + std.num.max(MIN_PAUSE_MS * 1_000_000, run_ns * PAUSE_PER_RUN)
+    // After a failure the rows stay as they are.
+    if event is .ChangedFiles { files, .. } && e.changed_files.set_statuses(files) { e.show_statuses() }
+    true
 }
 /// Returns whether other files changed than before.
-priv fn ChangedFiles.take_response(mut c: ChangedFiles, event: miso_text.protocol.project.Event, now: u64) -> bool {
-    c.request = .None
-    // The time of a frame may be a little behind the one of the request.
-    let run_ns = if c.asked_ns == 0 { 0 } else { now.saturating_sub(c.asked_ns) }
-    c.next_ns = now + std.num.max(MIN_PAUSE_MS * 1_000_000, run_ns * PAUSE_PER_RUN)
-    // After a failure the rows stay as they are.
-    let .ChangedFiles { files, .. } = event else {
-        if event is .Failed { reason: .Busy, .. } { c.is_stale = true }
-        return false
-    }
+priv fn ChangedFiles.set_statuses(mut c: ChangedFiles, files: Vec<miso_text.protocol.project.ChangedFile>) -> bool {
     let status_by_path = std.BTreeMap.new<str, kit.tree.FileStatus>()
     let folders = std.BTreeSet.new<str>()
     let staged = std.BTreeSet.new<str>()
@@ -102,16 +113,87 @@ fn State.status_of(e: State, path: str) -> kit.tree.FileStatus {
 
 test "after a request from before the first frame, the next one waits only the shortest pause" {
     let two_days_ns: u64 = 172_800_000_000_000
-    let c = ChangedFiles { request: .Some(core.RequestId.new(1)) }
-    let _ = c.take_response(.ChangedFiles { files: [], has_more: false }, two_days_ns)
-    assert c.next_ns == two_days_ns + MIN_PAUSE_MS * 1_000_000
+    let e = State.new()
+    let answer = miso_text.protocol.project.Event.ChangedFiles { files: [], has_more: false }
+    e.changed_files.read = .Reading { request_id: .new(1), asked_ns: 0, again: false }
+    assert e.on_changes_response(.new(1), answer, two_days_ns)
+    assert e.changed_files.next_ns == two_days_ns + MIN_PAUSE_MS * 1_000_000
     // Later ones wait as long as git needed, four times.
-    c.asked_ns = two_days_ns
-    let _ = c.take_response(.ChangedFiles { files: [], has_more: false }, two_days_ns + 1_000_000_000)
-    assert c.next_ns == two_days_ns + 5_000_000_000
+    e.changed_files.read = .Reading { request_id: .new(2), asked_ns: two_days_ns, again: false }
+    assert e.on_changes_response(.new(2), answer, two_days_ns + 1_000_000_000)
+    assert e.changed_files.next_ns == two_days_ns + 5_000_000_000
 }
 test "a response in a frame from before its request waits only the shortest pause" {
-    let c = ChangedFiles { request: .Some(core.RequestId.new(1)), asked_ns: 2_000_000_000 }
-    let _ = c.take_response(.ChangedFiles { files: [], has_more: false }, 1_000_000_000)
-    assert c.next_ns == 1_000_000_000 + MIN_PAUSE_MS * 1_000_000
+    let e = State.new()
+    e.changed_files.read = .Reading { request_id: .new(1), asked_ns: 2_000_000_000, again: false }
+    assert e.on_changes_response(.new(1), .ChangedFiles { files: [], has_more: false }, 1_000_000_000)
+    assert e.changed_files.next_ns == 1_000_000_000 + MIN_PAUSE_MS * 1_000_000
+}
+test "changes during a read and its pause ask once more after the pause" {
+    let world = std.sync.Mutex.new(miso_text.protocol.project.ProjectState.new("/p", []))
+    provide { miso_text.protocol.project.InMemoryProject(world) } {
+        let e = State.new()
+        let cmds = ui.Cmds.new<Msg>()
+        cmds.now_ns = 1_000_000_000
+        e.request_changes(mut cmds)
+        e.mark_changes_stale()
+        e.request_changes(mut cmds)
+        let replies = miso_text.protocol.project.Inbox.take_messages()
+        assert replies.len() == 1
+        cmds.now_ns = 2_000_000_000
+        assert e.on_response(replies[0].request_id ?? .new(0), replies[0].event, cmds.now())
+        e.request_changes(mut cmds)
+        assert cmds.pop() is .Some(.After { delay_ns: 4_000_000_000, msg: .RequestChanges })
+        for _ in 0..2 {
+            e.mark_changes_stale()
+            e.request_changes(mut cmds)
+        }
+        assert cmds.is_empty()
+        assert miso_text.protocol.project.Inbox.take_messages().is_empty()
+        cmds.now_ns = 6_000_000_000
+        let _ = e.on(false, .RequestChanges, mut cmds)
+        e.request_changes(mut cmds)
+        let next = miso_text.protocol.project.Inbox.take_messages()
+        assert next.len() == 1
+        assert e.on_response(next[0].request_id ?? .new(0), next[0].event, cmds.now())
+        assert e.changed_files.read is .Idle
+    }
+    let _ = std.sync.Mutex.into_inner(move world)
+}
+test "a busy server leaves another read due, other failures wait for a change" {
+    let e = State.new()
+    e.changed_files.read = .Reading { request_id: .new(1), asked_ns: 0, again: false }
+    assert e.on_changes_response(.new(1), .Failed { path: "", reason: .Busy }, 1)
+    assert e.changed_files.read is .Due && e.changed_files.next_ns == 1 + MIN_PAUSE_MS * 1_000_000
+    e.changed_files.read = .Reading { request_id: .new(2), asked_ns: e.changed_files.next_ns, again: false }
+    assert e.on_changes_response(.new(2), .Failed { path: "", reason: .Other }, 600_000_000)
+    assert e.changed_files.read is .Idle
+    e.mark_changes_stale()
+    assert e.changed_files.read is .Due
+}
+test "refresh keeps the pause deadline and ignores an old timer and an old response during a new read" {
+    let world = std.sync.Mutex.new(miso_text.protocol.project.ProjectState.new("/p", []))
+    provide { miso_text.protocol.project.InMemoryProject(world) } {
+        let e = State.new()
+        let cmds = ui.Cmds.new<Msg>()
+        e.changed_files.next_ns = 500_000_000
+        e.request_changes(mut cmds)
+        assert cmds.len() == 1
+        e.refresh()
+        assert e.changed_files.read is .Due && e.changed_files.next_ns == 500_000_000
+        cmds.now_ns = 500_000_000
+        e.request_changes(mut cmds)
+        let first = miso_text.protocol.project.Inbox.take_messages()
+        assert first.len() == 2
+        let _ = e.on(false, .RequestChanges, mut cmds)
+        assert e.changed_files.read is .Reading { .. }
+        e.refresh()
+        e.request_changes(mut cmds)
+        let second = miso_text.protocol.project.Inbox.take_messages()
+        assert second.len() == 2
+        assert !e.on_response(first[1].request_id ?? .new(0), first[1].event, cmds.now())
+        assert e.changed_files.next_ns == 500_000_000
+        assert e.on_response(second[1].request_id ?? .new(0), second[1].event, cmds.now())
+    }
+    let _ = std.sync.Mutex.into_inner(move world)
 }
