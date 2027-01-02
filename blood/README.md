@@ -45,6 +45,7 @@ Start with what a person does. In a window, the feature owns what it shows and h
 Open the repository root in VS Code and open a Blood file. Run **Tasks: Run Task** from the Command Palette and type **Blood**. The tasks use the saved files in this checkout.
 
 - **Trace services in this file** lists requirements, candidate providers and installation sites. To narrow the results, select a name such as `Settings.set` in [settings.blood](pkg/settings/settings.blood) and run **Trace selected function or service**. Command-click a source location in the terminal to open it.
+- **Observe selected service in a test** runs one ordinary test in a temporary copy. With `Settings.set` selected, enter `settings.settings in memory keep the file contract`. The last section lists which candidate operations ran anywhere in the test. It cannot attribute each call to one caller.
 - **Show packages affected by this file** separates production callers from test-only callers.
 - **Check this file locally** checks the saved file in the open checkout. It can reuse the previous check without waiting for a shared test folder.
 - **Explain push tests for this file** shows which tests the hook would choose. **Run ordinary tests in this file** runs the tests in the open file.
