@@ -296,21 +296,71 @@ test "a branch switch holds overlapping turns and excludes another switch until 
         ], [])
         add_client(server, 4)
         add_client(server, 5)
-        let how = miso_code.protocol.chats.NewChat { harness: .Codex, folder: "/w", text: "Hi" }
-        let switch = miso_code.protocol.chats.NewChat { checkout: .Switch("lamp"), ..how.clone() }
+        // A trailing slash in --data stays in the worktree path. The folder picker returns a single slash.
+        let worktree = "/data//worktrees/p/fix"
+        let how = miso_code.protocol.chats.NewChat { harness: .Codex, folder: worktree.clone(), text: "Hi" }
+        let switch = miso_code.protocol.chats.NewChat {
+            folder: "/data/worktrees/p/fix", checkout: .Switch("lamp"), ..how.clone()
+        }
         handle_request(server, 4, .{ request_id: .new(1), body: .Start(switch.clone()) })
         let (q, _) = next_chat_job(server) ?? fail std.NotFound {}
         handle_request(server, 5, .{ request_id: .new(2), body: .Start(how.clone()) })
         assert take_agent_job(server) is .None
-        handle_request(server, 5, .{ request_id: .new(3), body: .Start(switch) })
+        how.checkout = .Switch("main")
+        handle_request(server, 5, .{ request_id: .new(3), body: .Start(how.clone()) })
         assert next_chat_job(server) is .None
         assert take_messages(server, 5).1.any({ m => m is .Refused { request_id, .. } && request_id == .new(3) })
         how.folder = "/other"
+        how.checkout = .AsIs
         handle_request(server, 5, .{ request_id: .new(4), body: .Start(how) })
         assert take_agent_job(server) is .Some(.Turn(t)) && t.request.folder == "/other"
         let .Client { client, job: .CheckOut { request_id, chat } } = q else { fail std.NotFound {} }
         finish_checkout(server, client, request_id, chat, .Refused("Git failed."))
-        assert take_agent_job(server) is .Some(.Turn(t)) && t.request.folder == "/w"
+        assert take_agent_job(server) is .Some(.Turn(t)) && t.request.folder == worktree
+        // With the turn running first, the switch is refused instead.
+        handle_request(server, 4, .{ request_id: .new(5), body: .Start(switch) })
+        assert next_chat_job(server) is .None
+        assert take_messages(server, 4).1.any({ m => m is .Refused { request_id, .. } && request_id == .new(5) })
         assert server.with { r => !r.chat_jobs.has_changes() }
+    }
+}
+
+test "a branch stays while an open agent works in the background and until it answers" {
+    provide { std.sys.Clock.Test, RecordedSignals(std.sync.Shared.new_mutex<Vec<u64>>([])) } {
+        let server = std.sync.Mutex.new(ServerState {})
+        defer close(move server)
+        set_harnesses(server, [
+            miso_code.protocol.chats.InstalledHarness { harness: .Claude, program: .Some("/claude") }
+        ], [])
+        add_client(server, 4)
+        let how = miso_code.protocol.chats.NewChat { harness: .Claude, folder: "/w", text: "Serve" }
+        handle_request(server, 4, .{ request_id: .new(1), body: .Start(how.clone()) })
+        let .Some(.Turn(turn)) = take_agent_job(server) else { fail std.NotFound {} }
+        apply_output(server, turn.run_id, [.{
+            events: [.Text { id: "a", text: "Started" }, .Finished]
+            background_tasks: .Some([.{ id: "b", kind: .Command, title: "Serve" }])
+        }])
+        keep_agent(server, turn.run_id, "agent", 42)
+        let key = open_agent_key("agent", turn.chat)
+        how.checkout = .Switch("lamp")
+        for id in 2..4 {
+            // The list empties before the agent starts its own turn.
+            if id == 3 { set_background_tasks(server, key, [], 50) }
+            handle_request(server, 4, .{ request_id: .new(id), body: .Start(how.clone()) })
+            assert next_chat_job(server) is .None
+            assert take_messages(server, 4).1.any({ m => m is .Refused { request_id, .. } && request_id == .new(id) })
+        }
+        let own = begin_own_turn(server, key, .Claude, "Background work finished") ?? fail std.NotFound {}
+        assert own.request.is_own_turn
+        apply_output(server, own.run_id, [.{ events: [.Text { id: "b", text: "Done" }, .Finished] }])
+        keep_agent(server, own.run_id, "agent", 60)
+
+        // An idle program can stay open through a switch. New output waits for Git to finish.
+        handle_request(server, 4, .{ request_id: .new(4), body: .Start(how) })
+        let (q, _) = next_chat_job(server) ?? fail std.NotFound {}
+        assert begin_own_turn(server, key, .Claude, "More") is .None
+        let .Client { client, job: .CheckOut { request_id, chat } } = q else { fail std.NotFound {} }
+        finish_checkout(server, client, request_id, chat, .Refused("Git failed."))
+        assert begin_own_turn(server, key, .Claude, "More") is .Some(_)
     }
 }
