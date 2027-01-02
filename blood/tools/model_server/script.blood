@@ -5,20 +5,22 @@ namespace tools.model_server
 
 priv const SCRIPT_MARKER: str = "MODEL: "
 
-/// One answer of the model: a text, or a call of a tool, or an error.
+/// One answer of the model.
 pub struct Step {
-    pub text: str = ""
-    /// The name of a tool, and what it gets, as JSON.
-    pub call: str = ""
-    pub input: str = "{}"
-    /// An HTTP status, with `text` for its reason.
-    pub error: u64 = 0
-    /// What the service calls this error.
-    pub error_kind: str = ""
-    /// Only so often, and then the next step counts at once. 0 is always.
-    pub times: u64 = 0
+    pub action: ModelAction
     /// So long the model thinks. Of a text it says half before.
     pub wait_ms: u64 = 0
+}
+@derive(Eq) pub enum ModelAction {
+    Reply(ModelReply)
+    /// An HTTP status, what the service calls it, and why. Without a kind or a reason each service has its usual one.
+    /// It comes only so many `times`, and then the next step counts at once. 0 is always.
+    Error { status: u64, kind: str = "", reason: str = "", times: u64 = 0 }
+}
+@derive(Eq) pub enum ModelReply {
+    Text(str)
+    /// The name of a tool, and what it gets, as JSON.
+    Call { name: str, input: str = "{}" }
 }
 priv fn text_of(n: std.json.DocNode, key: str) -> str { if n.get(key) is .Some(v) { v.as_str() ?? "" } else { "" } }
 priv fn number_of(n: std.json.DocNode, key: str) -> u64 { if n.get(key) is .Some(v) { v.as_u64() ?? 0 } else { 0 } }
@@ -34,14 +36,18 @@ priv fn parse_script(message: str) -> Option<Vec<Step>> {
     let root = doc.root()
     let all = root.elems()
     while all.next(root) is .Some(n) {
-        out.push(Step {
-            text: text_of(n, "text"), call: text_of(n, "call")
-            input: if n.get("input") is .Some(input) { input.encode() } else { "{}" }
-            error: number_of(n, "error"), error_kind: text_of(n, "error_kind"), times: number_of(n, "times")
-            wait_ms: number_of(n, "wait_ms")
-        })
+        out.push(Step { action: action_of(n), wait_ms: number_of(n, "wait_ms") })
     }
     .Some(out)
+}
+/// A step with an error is one, whatever else it has, and the text is its reason. A call goes before a text.
+priv fn action_of(n: std.json.DocNode) -> ModelAction {
+    let (text, name, status) = (text_of(n, "text"), text_of(n, "call"), number_of(n, "error"))
+    if status > 0 {
+        return .Error { status, kind: text_of(n, "error_kind"), reason: text, times: number_of(n, "times") }
+    }
+    if name.is_empty() { return .Reply(.Text(text)) }
+    .Reply(.Call { name, input: if n.get("input") is .Some(input) { input.encode() } else { "{}" } })
 }
 
 /// A part of the conversation that a request has, in its order.
@@ -63,7 +69,23 @@ test "the model takes a step for each request, counted from the last message wit
     let script = "Please. MODEL: [{\"call\":\"Bash\",\"input\":{\"command\":\"ls\"}},{\"text\":\"Done\"}]</x>\nmore"
     let found = find_position([.Person("MODEL: [{\"text\":\"Old\"}]"), .Model, .Person(script), .Model, .Person("result")])
     assert found.index == 1 && found.steps.len() == 2
-    assert found.steps[0].call == "Bash" && found.steps[0].input == "{\"command\":\"ls\"}"
-    assert found.steps[1].text == "Done"
+    assert found.steps[0].action == .Reply(.Call { name: "Bash", input: "{\"command\":\"ls\"}" })
+    assert found.steps[1].action == .Reply(.Text("Done"))
     assert find_position([.Person("Hi"), .Model]).steps.is_empty()
+}
+test "each step does one thing" {
+    let steps: [(str, ModelAction, u64)] = [
+        ("{}", .Reply(.Text("")), 0), ("{\"text\":\"A\",\"wait_ms\":30}", .Reply(.Text("A")), 30)
+        ("{\"call\":\"Bash\"}", .Reply(.Call { name: "Bash" }), 0)
+        ("{\"text\":\"A\",\"call\":\"Bash\",\"wait_ms\":30}", .Reply(.Call { name: "Bash" }), 30)
+        ("{\"error\":529}", .Error { status: 529 }, 0)
+        (
+            "{\"error\":429,\"text\":\"Later\",\"call\":\"Bash\",\"error_kind\":\"busy\",\"times\":2,\"wait_ms\":30}",
+            .Error { status: 429, kind: "busy", reason: "Later", times: 2 }, 30
+        )
+    ]
+    for (text, action, wait_ms) in steps {
+        let found = parse_script("MODEL: [$text]") ?? { assert false; return }
+        assert found.len() == 1 && found[0].action == action && found[0].wait_ms == wait_ms
+    }
 }
