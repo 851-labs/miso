@@ -33,9 +33,11 @@ pub enum Msg {
 /// Whether lines are staged or unstaged from here, and what shows is still from before that.
 @derive(Copy, Eq) priv enum LineWrite { None, Running, Done }
 /// What came last, or why nothing did.
-@derive(Eq) enum Answer {
+enum Answer {
     Waiting
+    /// Without lines: the versions are the same, or one of them has none.
     Compared(Comparison)
+    Lines(LineComparison)
     /// This Mac has no git.
     NoGit
     NoRepository
@@ -47,6 +49,13 @@ pub enum Msg {
     old_path: Option<str>
 }
 fn Comparison.is_changed(c: Comparison) -> bool { c.old_path is .Some(_) || c.versions.before != c.versions.after }
+struct LineComparison {
+    comparison: Comparison
+    lines: diff.State
+    /// Counted once, as that goes through every line.
+    added: u64
+    removed: u64
+}
 
 pub struct State {
     priv path: str
@@ -57,15 +66,11 @@ pub struct State {
     /// When the next request may begin.
     priv next_ns: u64 = 0
     priv answer: Answer = .Waiting
-    /// The lines, if there are any.
-    priv lines: Option<diff.State> = .None
     /// Finds words in the lines.
     priv find: diff.FindSession = diff.FindSession.new()
     /// How both versions of an image show.
     priv old_zoom: kit.viewer.ZoomState = kit.viewer.ZoomState.new(.Never)
     priv new_zoom: kit.viewer.ZoomState = kit.viewer.ZoomState.new(.Never)
-    priv added: u64 = 0
-    priv removed: u64 = 0
     priv options: Options = Options {}
     /// Another tab has the file with edits that the disk doesn't have.
     priv has_unsaved_edits: bool = false
@@ -78,13 +83,33 @@ pub fn State.new(path: str, side: miso_text.protocol.source_control.Side) -> Sta
 /// The path of the file in the project.
 pub fn State.path(s: State) -> view str { s.path }
 pub fn State.options(s: State) -> Options { s.options }
+/// Both versions that show, as lines or not.
+fn State.comparison(s: State) -> Option<view Comparison> {
+    match s.answer {
+        .Compared(c) => .Some(c), .Lines(shown) => .Some(shown.comparison)
+        .Waiting | .NoGit | .NoRepository | .Failed(_) => .None
+    }
+}
+/// The lines, if there are any.
+fn State.lines(s: State) -> Option<view diff.State> {
+    match s.answer {
+        .Lines(shown) => .Some(shown.lines)
+        .Waiting | .Compared(_) | .NoGit | .NoRepository | .Failed(_) => .None
+    }
+}
+/// Takes the lines out for a change. Whoever does puts them back at once.
+fn State.take_lines(mut s: State) -> Option<LineComparison> {
+    if !(s.answer is .Lines(_)) { return .None }
+    let .Lines(shown) = std.mem.replace(mut s.answer, .Waiting) else { return .None }
+    .Some(move shown)
+}
 
 /// Programs often write many files after each other.
 priv const MIN_PAUSE_NS: u64 = 500_000_000
 
 /// The last commit, the index or the file may be others. What a commit did stays.
 pub fn State.mark_stale(mut s: State) {
-    if s.side is .Commit(_) && s.answer is .Compared(_) { return }
+    if s.side is .Commit(_) && s.comparison() is .Some(_) { return }
     s.request = if s.request is .Requested { request_id, .. } {
         .Requested { request_id, is_stale: true }
     } else { .Stale }
@@ -123,11 +148,11 @@ pub fn State.on_response(mut s: State, event: miso_text.protocol.source_control.
     s.request = if is_stale { .Stale } else { .Known }
     if !is_stale && s.line_write is .Done { s.line_write = .None }
     match event {
-        .Versions { file, versions } => s.show(.Compared(Comparison {
+        .Versions { file, versions } => s.show(Comparison {
             versions: versions.clone(), old_path: file.old_path.clone()
-        }))
-        .NoGit => s.show(.NoGit), .NoRepository => s.show(.NoRepository)
-        .Failed(reason) => s.show(.Failed(reason.clone()))
+        })
+        .NoGit => s.answer = .NoGit, .NoRepository => s.answer = .NoRepository
+        .Failed(reason) => s.answer = .Failed(reason.clone())
         // Nobody asks for it here.
         .Status(_) | .Commits(_) | .CommitFiles { .. } | .LastMessage(_) | .Branches(_) | .Stashes(_) | .WriteDone
         | .WriteFailed(_) => {}
@@ -136,6 +161,8 @@ pub fn State.on_response(mut s: State, event: miso_text.protocol.source_control.
 /// The file has another path now.
 pub fn State.rename(mut s: State, path: str) {
     s.path = path.clone()
+    // The message of a timer goes to the old path, where no tab is any more.
+    s.has_timer = false
     s.mark_stale()
 }
 /// What the window knows about the file.
@@ -146,35 +173,35 @@ pub fn State.set_file_state(mut s: State, has_unsaved_edits: bool, is_in_conflic
     s.update_line_actions()
 }
 
-priv fn State.show(mut s: State, move answer: Answer) {
-    if s.answer == answer { return }
-    s.answer = move answer
-    let file = s.file() ?? {
-        s.lines = .None
+/// Lines that show already stay where they are scrolled, and change only where the file did.
+priv fn State.show(mut s: State, move comparison: Comparison) {
+    if s.comparison() is .Some(same) && same == comparison { return }
+    let before = s.take_lines()
+    let file = s.file(comparison)
+    let (opens_lines, actions) = (s.has_file(.Some(comparison)), s.line_actions(comparison))
+    let .Some(file) = move file else {
+        s.answer = .Compared(move comparison)
         return
     }
     let (added, removed) = file.counts()
-    s.added = added
-    s.removed = removed
-    if move std.mem.take(mut s.lines) is .Some(lines) {
-        let lines = move lines
+    let lines = if move before is .Some(shown) {
+        let lines = shown.lines
         lines.update_file(move file)
-        lines.options.opens_lines = s.has_file()
-        lines.options.actions = s.line_actions()
-        s.lines = .Some(move lines)
-        return
+        lines.options.opens_lines = opens_lines
+        lines.options.actions = move actions
+        move lines
+    } else {
+        let lines = diff.State.new([file], diff.Options {
+            name: "Changes in ${fs.paths.file_name(s.path)}", layout: s.options.layout, wrap: s.options.wrap
+            headers: .Hidden, tab_width: s.options.tab_width, style: s.options.style, opens_lines, actions
+        })
+        s.find.search(mut lines)
+        move lines
     }
-    let lines = diff.State.new([file], diff.Options {
-        name: "Changes in ${fs.paths.file_name(s.path)}", layout: s.options.layout, wrap: s.options.wrap
-        headers: .Hidden, tab_width: s.options.tab_width, style: s.options.style,
-        opens_lines: s.has_file(), actions: s.line_actions()
-    })
-    s.find.search(mut lines)
-    s.lines = .Some(move lines)
+    s.answer = .Lines(LineComparison { comparison, lines, added, removed })
 }
 /// Both versions as lines, unless one of them has none or they are the same.
-priv fn State.file(s: State) -> Option<diff.File> {
-    let .Compared(c) = s.answer else { return .None }
+priv fn State.file(s: State, c: Comparison) -> Option<diff.File> {
     if !c.is_changed() { return .None }
     let (old, new) = (lines_of(c.versions.before.content)?, lines_of(c.versions.after.content)?)
     let file = diff.File.of_texts(s.path, old, new)
@@ -211,48 +238,47 @@ priv fn lines_of(content: miso_text.protocol.source_control.FileContent) -> Opti
 pub fn State.set_options(mut s: State, options: Options) {
     if s.options == options { return }
     s.options = options
-    if move std.mem.take(mut s.lines) is .Some(lines) {
-        let lines = move lines
-        lines.set_tab_width(options.tab_width)
-        lines.set_change_style(options.style)
-        lines.set_wrap(options.wrap)
-        lines.set_layout(options.layout)
-        s.lines = .Some(move lines)
+    if move s.take_lines() is .Some(shown) {
+        shown.lines.set_tab_width(options.tab_width)
+        shown.lines.set_change_style(options.style)
+        shown.lines.set_wrap(options.wrap)
+        shown.lines.set_layout(options.layout)
+        s.answer = .Lines(move shown)
     }
 }
 /// Whether there are lines to find something in.
-pub fn State.has_lines(s: State) -> bool { s.lines is .Some(_) }
-pub fn State.is_find_bar_open(s: State) -> bool { s.lines is .Some(_) && s.find.is_open() }
+pub fn State.has_lines(s: State) -> bool { s.answer is .Lines(_) }
+pub fn State.is_find_bar_open(s: State) -> bool { s.has_lines() && s.find.is_open() }
 pub fn State.open_find_bar(mut s: State) {
-    if move std.mem.take(mut s.lines) is .Some(lines) {
-        let lines = move lines
-        s.find.start(mut lines)
-        s.lines = .Some(move lines)
+    if move s.take_lines() is .Some(shown) {
+        s.find.start(mut shown.lines)
+        s.answer = .Lines(move shown)
     }
 }
-pub fn State.has_changed_lines(s: State) -> bool { s.lines is .Some(_) && s.added + s.removed > 0 }
+pub fn State.has_changed_lines(s: State) -> bool {
+    s.answer is .Lines(shown) && shown.added + shown.removed > 0
+}
 /// Goes to the next change, or to the one before.
 pub fn State.go_to_change(mut s: State, back: bool, now: u64) {
-    if move std.mem.take(mut s.lines) is .Some(lines) {
-        let lines = move lines
-        lines.step_change(back, now)
-        s.lines = .Some(move lines)
+    if move s.take_lines() is .Some(shown) {
+        shown.lines.step_change(back, now)
+        s.answer = .Lines(move shown)
     }
 }
 /// What the find bar says.
 pub fn State.on_find(mut s: State, move m: kit.FindMsg, now: u64) -> diff.FindOut {
-    let .Some(lines) = move std.mem.take(mut s.lines) else { return .Nothing }
-    let lines = move lines
-    let out = s.find.on(mut lines, move m, now)
-    s.lines = .Some(move lines)
+    let .Some(shown) = move s.take_lines() else { return .Nothing }
+    let out = s.find.on(mut shown.lines, move m, now)
+    s.answer = .Lines(move shown)
     out
 }
 pub fn State.on(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) -> Option<Out> {
     match move m {
-        .Diff(m) => if move std.mem.take(mut s.lines) is .Some(lines) {
-            let lines = move lines
-            let out = cmds.scope({ (move m: diff.Msg) -> Msg => .Diff(move m) }) { mut c => lines.on(move m, mut c) }
-            s.lines = .Some(move lines)
+        .Diff(m) => if move s.take_lines() is .Some(shown) {
+            let out = cmds.scope({ (move m: diff.Msg) -> Msg => .Diff(move m) }) { mut c =>
+                shown.lines.on(move m, mut c)
+            }
+            s.answer = .Lines(move shown)
             if out is .OpenLine { number, .. } { return .Some(.OpenFile { line: .Some(number - 1) }) }
             if out is .RunAction { id, on } && s.line_change(id, on) is .Some(change) {
                 // A discard asks first, and may not happen.
@@ -265,7 +291,7 @@ pub fn State.on(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) -> Option<Out
         .PreviousChange => s.go_to_change(true, cmds.now())
         .Zoom { side, m } => if side is .Old { s.old_zoom.on(m, cmds.now()) } else { s.new_zoom.on(m, cmds.now()) }
         .OpenFile => {
-            let number: Option<u64> = if s.lines is .Some(lines) { lines.number_in_sight(0) } else { .None }
+            let number: Option<u64> = if s.lines() is .Some(lines) { lines.number_in_sight(0) } else { .None }
             return .Some(.OpenFile { line: number.map({ move n => n - 1 }) })
         }
         .Retry => s.mark_stale()
