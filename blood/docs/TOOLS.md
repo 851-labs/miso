@@ -79,6 +79,10 @@ A random test that fails prints `MISO_REPLAY=` and a token. Put that before `./b
 
 ## While you work on a part
 
+`./b check PATH` uses a dedicated compiler slot for a single file or folder. Switch between packages freely. With explicit compiler options, the compiler chooses its usual slot unless you supply one. The full `./b check` still checks the workspace with and without tests.
+
+For repeated edits in one checkout, use `MISO_IN_PLACE=1 ./b check pkg/settings` or `MISO_IN_PLACE=1 ./b test pkg/settings` to avoid the trip to a shared test folder. The first run may have to build dependencies. Leave the variable unset for the usual shared caches.
+
 ```sh
 ./b check                                          # after each change
 ./b test apps/text/client/sidebar/search           # a part, without a window
