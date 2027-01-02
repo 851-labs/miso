@@ -56,10 +56,7 @@ pub struct State {
     priv selection: Option<str> = .None
     /// A folder that has the keyboard while another row is selected.
     priv focus_group: Option<str> = .None
-    /// A fold, a move and the scroll that keeps rows in place, from 0 to 1.
-    priv transition: Option<ui.motion.Track> = .None
-    /// The scroll that goes with the fold.
-    priv slide: Option<(f32, f32)> = .None
+    priv transition: Option<LayoutTransition> = .None
     priv scroll: kit.scroll.ScrollState = kit.scroll.ScrollState.new()
     /// A row to show once the list knows its size.
     priv pending: Option<str> = .None
@@ -77,6 +74,11 @@ pub struct State {
     priv is_motion_reduced: bool = false
     /// How long the theme takes for what moves.
     priv duration_scale: f32 = 1.0
+}
+/// A fold or move, from 0 to 1, and the scroll that follows it.
+@derive(Copy) struct LayoutTransition {
+    track: ui.motion.Track
+    slide: Option<(f32, f32)> = .None
 }
 /// What a list starts with. See the fields of `State`.
 @derive(Copy) pub struct Options {
@@ -135,7 +137,7 @@ pub fn State.bottom(s: State) -> f32 { s.bottom }
 /// How far the fold is by the clock, and as drawn: with Reduce Motion it is over at once.
 @budget(max_heap_allocs: 0)
 fn State.transition_progress(s: State, now: u64) -> f32 {
-    match s.transition { .Some(t) => ui.clamp01(t.sample(now).x), .None => 1.0 }
+    match s.transition { .Some(t) => ui.clamp01(t.track.sample(now).x), .None => 1.0 }
 }
 priv const SPEED_NS: u64 = 1_000_000
 /// How fast the end of the list moves, in points a second.
@@ -146,14 +148,22 @@ priv fn State.speed(s: State, now: u64) -> f32 {
     (s.layout.height_at(s.progress(now)) - before) / (SPEED_NS.to_f32() / 1.0e9)
 }
 /// Starts a fold to the layout that was just set. One that goes the same way as the last goes on as fast.
-priv fn State.start_transition(mut s: State, speed: f32, now: u64) {
+priv fn State.start_transition(mut s: State, at: f32, anchor: Option<(str, u64, f32)>, speed: f32, now: u64) {
     let left = s.layout.target_origin(s.layout.slots.len()) - s.layout.height()
     let v = if left.abs() > 1.0 { std.num.max(speed / left, 0.0) } else { 0.0 }
     // Faster than this it would swing past the end.
     let most = motion.TAU / (kit.EXPAND.enter.duration * s.duration_scale)
-    s.transition = .Some(
-        kit.expand_track(motion.Pose { x: 0.0, v: std.num.min(v, most) }, 1.0, s.duration_scale, now, 0.002)
-    )
+    let track = kit.expand_track(motion.Pose { x: 0.0, v: std.num.min(v, most) }, 1.0, s.duration_scale, now, 0.002)
+    let slide: Option<(f32, f32)> = .None
+    if at > 0.0 && anchor is .Some((id, key, origin))
+        && s.layout.index.get_cloned(id) is .Some(next) && s.layout.slots[next].key == key {
+        let by = s.layout.target_origin(next) - origin
+        if by != 0.0 {
+            s.scroll.hold_at(at)
+            slide = .Some((at, at + by))
+        }
+    }
+    s.transition = .Some(LayoutTransition { track, slide })
 }
 @budget(max_heap_allocs: 0)
 fn State.progress(s: State, now: u64) -> f32 { if s.is_motion_reduced { 1.0 } else { s.transition_progress(now) } }
@@ -164,11 +174,13 @@ fn State.content_height_now(s: State, now: u64) -> f32 {
     let rows = if s.transition.is_some() { s.layout.height_at(s.progress(now)) } else { s.layout.height() }
     s.top + std.f32.ceil(rows) + s.end_space()
 }
+@budget(max_heap_allocs: 0)
+priv fn State.slide(s: State) -> Option<(f32, f32)> { s.transition?.slide }
 /// How far the rows are scrolled up in a window `h` tall.
 @budget(max_heap_allocs: 0)
 fn State.offset_in(s: State, now: u64, h: f32) -> f32 {
     let most = std.num.max(0.0, s.content_height_now(now) - h)
-    if s.slide is .Some((from, to)) && s.transition.is_some() {
+    if s.slide() is .Some((from, to)) {
         return std.num.clamp(mix(from, to, s.progress(now)), 0.0, most)
     }
     s.scroll.offset_within(now, most)
@@ -243,19 +255,13 @@ priv fn State.change(
         s.items = move items
         s.layout.dragged_id = s.dragged_id()
         s.layout.set(s.items, animated, at, view)
-        s.transition = .None
-        if animated && s.layout.is_moving() { s.start_transition(speed, now) }
-        s.slide = .None
         s.scroll.content_len = s.content_height()
-        if s.transition.is_some() && at > 0.0 && anchor is .Some((id, key, origin))
-            && s.layout.index.get_cloned(id) is .Some(next) && s.layout.slots[next].key == key {
-            let by = s.layout.target_origin(next) - origin
-            if by != 0.0 {
-                s.scroll.hold_at(at)
-                s.slide = .Some((at, at + by))
-            }
+        if animated && s.layout.is_moving() {
+            s.start_transition(at, anchor, speed, now)
+        } else {
+            s.transition = .None
+            if s.scroll.is_at_rest(now) { s.scroll.jump_to(at) }
         }
-        if s.transition is .None && s.scroll.is_at_rest(now) { s.scroll.jump_to(at) }
         if s.drag is .Some(d) && !s.layout.index.contains(d.id) { s.drag = .None }
         if s.rename is .Some(r) && !s.layout.index.contains(r.id) { s.rename = .None }
     } else if pace is .Instant { s.finish() }
@@ -308,13 +314,11 @@ fn State.settle(mut s: State, now: u64) {
 }
 /// Puts every row in its place at once.
 fn State.finish(mut s: State) {
-    if s.transition is .None { return }
-    s.transition = .None
+    let .Some(t) = std.mem.replace(mut s.transition, .None) else { return }
     s.layout.advance(1.0)
     s.scroll.content_len = s.content_height()
-    if s.slide is .Some((_, to)) {
+    if t.slide is .Some((_, to)) {
         s.scroll.jump_to(to)
-        s.slide = .None
     } else if s.scroll.roll is .Rest { at } {
         s.scroll.jump_to(at)
     }
@@ -339,15 +343,17 @@ pub fn State.reveal(mut s: State, id: str, now: u64) {
     }
     s.pending = .None
     let from = s.offset(now)
-    let desired = if s.slide is .Some((_, to)) { to } else { from }
+    let desired = if s.slide() is .Some((_, to)) { to } else { from }
     let to = s.shown_at(i, desired, s.scroll.viewport_len)
-    if s.transition is .None {
+    let .Some(t) = s.transition else {
         if to != from { s.scroll.jump_to(to) }
         return
     }
     // The scroll joins the fold where it is.
     let p = s.progress(now)
-    s.slide = if to == from { .None } else { .Some((if p < 0.99 { (from - to * p) / (1.0 - p) } else { from }, to)) }
+    let start = if p < 0.99 { (from - to * p) / (1.0 - p) } else { from }
+    let slide: Option<(f32, f32)> = if to == from { .None } else { .Some((start, to)) }
+    s.transition = .Some(LayoutTransition { track: t.track, slide })
 }
 /// The offset closest to `from` that shows slot `i` in a window `h` tall.
 @budget(max_heap_allocs: 0)
