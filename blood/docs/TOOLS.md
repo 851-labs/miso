@@ -67,6 +67,17 @@ The example lists both settings implementations and observes four operations on 
 
 This runs one ordinary test afresh on the native engine. It skips live and real-watch tests. The tool inserts literal markers in a temporary source copy and discards the copy and test output after reading the markers. No call arguments or return values are recorded. A missing marker is inconclusive, for instance if the test output was truncated. The extra compilation and markers make this unsuitable for timing tests.
 
+For a running app, use `--observe-app code` or `--observe-app text`.
+
+```sh
+./b tree pkg/settings --effects Settings.set --observe-app code
+./b tree pkg/settings --effects Settings.set --observe-app text --json
+```
+
+The tool builds a temporary development copy of that app, starts it with `--samples --headless` in an isolated home, waits for the sample window to settle and quits. The fresh build can take a minute or more. The app gets no project, data folder or custom script. This traces sample startup through shutdown and never attaches to an existing session.
+
+In the JSON report, `installed` lists candidate layers whose `provide` bodies were entered in the app’s `main.blood`. The `observed` list records distinct operations that ran on candidate layers anywhere in the process. An installed layer can receive no calls. For example, opening a sample can install the settings writer without writing any settings.
+
 `./b test pkg/fs/disk --tag real-watch` runs the tests that get changes from macOS itself, and so does `apps/code/server/file_requests`. `./b test` leaves them out, because macOS loses changes for every program while many watches are opened. All other tests use `fs.disk.MacWatchCalls(.Polling)`, which looks by itself.
 
 `./b test` leaves out the tests with `@tag("live")`, which use real files, processes, windows or clocks, see “Live tests” in [STRUCTURE.md](STRUCTURE.md). `./b test pkg/fs/disk --live` runs only those, and `--all` both. The check before a push runs live tests only for the folders in `scripts/live-before-push.txt`, whose code deletes, moves or overwrites a person’s files. All of them run before a stable release, and those of the app before a snapshot. So run the ones of what you changed by hand.
