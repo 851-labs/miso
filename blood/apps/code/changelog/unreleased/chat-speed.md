@@ -1,0 +1,1 @@
+- Miso Code no longer quits when a model offers only speed choices and the chat’s previous speed is no longer available.

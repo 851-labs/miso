@@ -9,15 +9,20 @@
 /// ```
 namespace miso_code.client.side_panel.terminal
 
-/// `NotStarted` until the first frame, which gives the size.
-@derive(Copy, Eq) enum ShellStatus { NotStarted, Starting, Running(shell.Id), Ended }
+@derive(Eq) enum ShellStatus {
+    /// The launch command waits for the first size.
+    NotStarted(str)
+    /// All input so far and the viewport sent with the request.
+    Starting { input: str, fit: shell.sessions.Viewport }
+    Running(shell.Id), Ended
+}
 
 /// Tabs have numbers that no other tab of the window ever had.
 struct TerminalTab {
     id: u64
     /// Where its shell starts.
     folder: str
-    status: ShellStatus = .NotStarted
+    priv status: ShellStatus = .NotStarted("")
     screen: terminal.view.State
     /// What the program calls the window. Empty until one does.
     title: str = ""
@@ -30,15 +35,14 @@ struct TerminalTab {
     has_alert: bool = false
     /// The owner checks in a moment what runs in it.
     priv is_check_scheduled: bool = false
-    /// Typed before the shell was there.
-    priv pending_input: str = ""
-    /// The last viewport that was sent to the shell.
-    priv sent_viewport: Option<shell.sessions.Viewport> = .None
 }
 fn TerminalTab.new(id: u64, folder: str) -> TerminalTab {
     let t = TerminalTab { id, folder: folder.clone(), screen: terminal.view.State.new() }
     t.screen.is_shared = true
     t
+}
+fn TerminalTab.shell_id(t: TerminalTab) -> Option<shell.Id> {
+    if t.status is .Running(id) { .Some(id) } else { .None }
 }
 
 /// What the owner has to do for the tab.
@@ -64,16 +68,22 @@ fn TerminalTab.on(
     mut t: TerminalTab, move m: terminal.view.Msg, mut cmds: ui.Cmds<terminal.view.Msg>
 ) -> Vec<TabAction> {
     let out: Vec<TabAction> = []
-    let is_first = m is .Sized { .. } && t.status is .NotStarted
+    let is_sized = m is .Sized { .. }
     let (is_clear, is_recolor) = (m is .Clear, m is .Colors(_))
     let is_used = m is .Focus(true) | .Press { .. } | .Mouse { kind: .Press(_), .. } | .Key(_, _) | .Text(_) | .Paste(_)
     if m is .Text(_) | .Paste(_) | .Key(_, _) { t.has_typed = true }
     let terminal_action = t.screen.on(move m, mut cmds)
-    if is_first {
-        t.status = .Starting
-        let viewport = t.viewport()
-        t.sent_viewport = .Some(viewport)
-        out.push(.Start(viewport))
+    if is_sized {
+        t.status = match move std.mem.replace(mut t.status, .Ended) {
+            .NotStarted(input) => {
+                let fit = t.viewport()
+                out.push(.Start(fit))
+                .Starting { input, fit }
+            }
+            .Starting { input, fit } => .Starting { input, fit }
+            .Running(id) => .Running(id)
+            .Ended => .Ended
+        }
     }
     if t.status is .Running(_) {
         if is_recolor { t.send_viewport(mut out) }
@@ -83,10 +93,10 @@ fn TerminalTab.on(
     match move terminal_action {
         .Some(.Send(bytes)) => match t.status {
             .Running(_) => out.push(.Write(move bytes))
-            .Starting => t.pending_input.push(bytes)
+            .Starting { .. } => t.type_on_start(bytes)
             // Any key closes what is over.
             .Ended => if t.has_typed { out.push(.CloseTab) }
-            .NotStarted => {}
+            .NotStarted(_) => {}
         }
         // One that only starts now gets its size once it is there.
         .Some(.Resize { .. }) => if t.status is .Running(_) { t.send_viewport(mut out) }
@@ -100,15 +110,44 @@ fn TerminalTab.on(
 }
 /// The shell is there. It may still need what happened since `.Start`.
 fn TerminalTab.on_started(mut t: TerminalTab, id: shell.Id) -> Vec<TabAction> {
-    t.status = .Running(id)
     let out: Vec<TabAction> = []
-    if t.sent_viewport != .Some(t.viewport()) { t.send_viewport(mut out) }
-    let pending_input = std.mem.take(mut t.pending_input)
-    if !pending_input.is_empty() { out.push(.Write(move pending_input)) }
+    let input = match move std.mem.replace(mut t.status, .Running(id)) {
+        .Starting { input, fit } => {
+            if fit != t.viewport() { t.send_viewport(mut out) }
+            move input
+        }
+        // Attaching to a running shell skips the start request.
+        .NotStarted(input) => {
+            t.send_viewport(mut out)
+            move input
+        }
+        .Running(previous) => {
+            t.status = .Running(previous)
+            return []
+        }
+        .Ended => {
+            t.on_ended()
+            return []
+        }
+    }
+    if !input.is_empty() { out.push(.Write(move input)) }
     out
 }
 /// Types this as soon as the shell is there.
-fn TerminalTab.type_on_start(mut t: TerminalTab, text: str) { t.pending_input.push(text) }
+fn TerminalTab.type_on_start(mut t: TerminalTab, text: str) {
+    t.status = match move std.mem.replace(mut t.status, .Ended) {
+        .NotStarted(input) => {
+            input.push(text)
+            .NotStarted(move input)
+        }
+        .Starting { input, fit } => {
+            input.push(text)
+            .Starting { input, fit }
+        }
+        .Running(id) => .Running(id)
+        .Ended => .Ended
+    }
+}
 /// This is on its screen, from a server that may not know this window yet.
 fn TerminalTab.on_screen(mut t: TerminalTab, size: shell.Size, bytes: [u8], now: u64) -> Vec<TabAction> {
     t.screen.restore(size.cols, size.rows, bytes, now)
@@ -123,9 +162,8 @@ priv fn TerminalTab.viewport(t: TerminalTab) -> shell.sessions.Viewport {
     shell.sessions.Viewport { size: shell.Size { cols, rows }, colors: t.screen.screen().colors() }
 }
 /// Nothing before the size is known.
-priv fn TerminalTab.send_viewport(mut t: TerminalTab, mut out: Vec<TabAction>) {
+priv fn TerminalTab.send_viewport(t: TerminalTab, mut out: Vec<TabAction>) {
     if t.screen.available_size() == (0, 0) { return }
-    t.sent_viewport = .Some(t.viewport())
     out.push(.SetViewport(t.viewport()))
 }
 
@@ -176,8 +214,9 @@ priv fn TerminalTab.apply_terminal_events(mut t: TerminalTab, is_visible: bool) 
         }
     }
 }
+fn TerminalTab.on_ended(mut t: TerminalTab) { t.status = .Ended }
 priv fn TerminalTab.show_ended(mut t: TerminalTab, message: str, now: u64) {
-    t.status = .Ended
+    t.on_ended()
     t.has_typed = false
     let _ = t.screen.feed(std.bytes.of_str("\r\n$message Press any key to close this tab.\r\n").view_of(), now)
 }

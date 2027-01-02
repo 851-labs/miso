@@ -26,10 +26,14 @@ priv struct ReplyProgress {
 /// before the window saw it, and then nobody knows how long it takes.
 priv struct RunningCall { key: EntryKey, index: u64, seen_at: u64, has_known_start: bool }
 /// How much of which conversation was there at the last look. What comes after it in the same snapshot is new.
-priv struct ObservedEnd { chat: miso_code.protocol.chats.ChatId, snapshot_revision: u64, end: u64 }
+priv struct ObservedEnd {
+    chat: miso_code.protocol.chats.ChatId
+    snapshot_revision: u64
+    end: u64
+    reply: Option<ReplyProgress> = .None
+}
 
 struct TurnProgress {
-    priv reply: Option<ReplyProgress> = .None
     /// The calls that run in each chat, in their order, so that their time goes on while another chat shows.
     priv calls: Map<miso_code.protocol.chats.ChatId, Vec<RunningCall>> = Map.new()
     priv observed: Option<ObservedEnd> = .None
@@ -40,42 +44,44 @@ struct TurnProgress {
 /// Looks at the end of the conversation. Call it after each change, and when `next_change` is due.
 fn TurnProgress.observe(mut t: TurnProgress, c: miso_code.protocol.chats.Conversation, now: u64) {
     let n = c.entries.len()
-    let start = c.turn_start()
     let seen = std.mem.take(mut t.observed)
-    if n > 0 {
-        t.observed = .Some(ObservedEnd {
-            chat: c.id.clone(), snapshot_revision: c.snapshot_revision, end: c.prefix.first + n
-        })
-    }
-    if !(c.phase is .Working) || n == 0 || start is .None {
-        t.reply = .None
+    if n == 0 {
         let _ = t.calls.remove(c.id)
         return
     }
-    let last = c.entries[n - 1]
-    let turn = c.entries[start ?? 0]
-    // Everything from here on began after the last look. Before the first frame the window has no clock yet.
-    let new_from: Option<u64> = if seen is .Some(seen) && seen.chat == c.id
-        && seen.snapshot_revision == c.snapshot_revision && now > 0 { .Some(seen.end) } else { .None }
-    t.observe_calls(c, start ?? 0, new_from, now)
-    if last.block is .Reply(text) {
-        if t.reply is .Some(reply) && reply.key.entry == last.id && reply.key.turn == turn.id {
-            if text.len() != reply.length {
-                t.reply = .Some(ReplyProgress {
-                    key: reply.key.clone(), length: text.len(), changed_at: now, has_paused: reply.has_paused
-                })
-            } else if !reply.has_paused && t.is_paused(c, now) {
-                t.reply = .Some(ReplyProgress {
-                    key: reply.key.clone(), length: reply.length, changed_at: reply.changed_at, has_paused: true
-                })
-            }
-            return
-        }
-        let key = EntryKey { turn: turn.id.clone(), entry: last.id.clone() }
-        t.reply = .Some(ReplyProgress { key, length: text.len(), changed_at: now })
-        return
+    let end = ObservedEnd { chat: c.id.clone(), snapshot_revision: c.snapshot_revision, end: c.prefix.first + n }
+    if c.phase is .Working && c.turn_start() is .Some(start) {
+        if seen is .Some(old) && old.chat != c.id { seen = .None }
+        // Everything from here on began after the last look. Before the first frame the window has no clock yet.
+        let new_from: Option<u64> = if seen is .Some(old) && old.snapshot_revision == c.snapshot_revision && now > 0 {
+            .Some(old.end)
+        } else { .None }
+        t.observe_calls(c, start, new_from, now)
+        end.reply = observe_reply(move seen, c, start, now)
+    } else {
+        let _ = t.calls.remove(c.id)
     }
-    t.reply = .None
+    t.observed = .Some(move end)
+}
+priv fn observe_reply(
+    move seen: Option<ObservedEnd>, c: miso_code.protocol.chats.Conversation, start: u64, now: u64
+) -> Option<ReplyProgress> {
+    let last = c.entries[c.entries.len() - 1]
+    let .Reply(text) = last.block else { return .None }
+    let turn = c.entries[start]
+    if move seen is .Some(ObservedEnd { reply: .Some(reply), .. }) {
+        if reply.key.entry == last.id && reply.key.turn == turn.id {
+            if text.len() != reply.length {
+                reply.length = text.len()
+                reply.changed_at = now
+            } else if !reply.has_paused && reply.is_paused(c, now) {
+                reply.has_paused = true
+            }
+            return .Some(move reply)
+        }
+    }
+    let key = EntryKey { turn: turn.id.clone(), entry: last.id.clone() }
+    .Some(ReplyProgress { key, length: text.len(), changed_at: now })
 }
 /// Several calls can run at once, and the last one may be the first to end.
 priv fn TurnProgress.observe_calls(
@@ -108,35 +114,32 @@ fn TurnProgress.set_unknown_starts(mut t: TurnProgress, chat: miso_code.protocol
     t.calls.insert(chat.clone(), calls)
 }
 /// Whether the last reply has stopped, as far as anyone can tell. The final answer never pauses.
-priv fn TurnProgress.is_paused(t: TurnProgress, c: miso_code.protocol.chats.Conversation, now: u64) -> bool {
-    t.reply is .Some(reply) && !is_answering(c) && now >= reply.changed_at + REPLY_PAUSE_MS * NS_PER_MS
+priv fn ReplyProgress.is_paused(reply: ReplyProgress, c: miso_code.protocol.chats.Conversation, now: u64) -> bool {
+    !is_answering(c) && now >= reply.changed_at + REPLY_PAUSE_MS * NS_PER_MS
 }
 priv fn is_answering(c: miso_code.protocol.chats.Conversation) -> bool {
     c.turn_start() is .Some(i) && c.entries[i].turn is .Some(t) && t.outcome is .Answering
 }
-priv fn is_reading_folder(c: miso_code.protocol.chats.Conversation) -> bool {
-    c.turn_start() is .Some(i) && c.entries[i].turn is .Some(t) && t.is_reading_folder
-}
-priv fn waiting_for(c: miso_code.protocol.chats.Conversation) -> str {
-    if c.turn_start() is .Some(i) && c.entries[i].turn is .Some(t) { t.waiting_for.clone() } else { "" }
-}
 
 priv const WAITING_FOR_ANSWER: str = "Waiting for your answer"
 priv const READING_FOLDER: str = "Reading the folder, so that you can undo this turn"
-/// What the line says about `c`, as it was observed last. Words that arrive say enough.
-fn TurnProgress.status_line(
+/// What the line says about the running turn, as it was observed last. Words that arrive say enough.
+fn TurnProgress.working_line(
     t: TurnProgress, c: miso_code.protocol.chats.Conversation, now: u64
 ) -> Option<StatusLine> {
-    if !(c.phase is .Working) { return .None }
-    let waiting_for = waiting_for(c)
-    let text = if c.waits_for_answer() { WAITING_FOR_ANSWER.clone() }
-        else if is_reading_folder(c) { READING_FOLDER.clone() }
-        else if !waiting_for.is_empty() { waiting_for }
-        else { thought_title(c) ?? t.call_label(c, now) ?? "Thinking" }
+    let text = if c.waits_for_answer() { WAITING_FOR_ANSWER.clone() } else {
+        match move c.turn_wait() {
+            .ReadingFolder => READING_FOLDER.clone()
+            .WaitingFor(what) => move what
+            .None => thought_title(c) ?? t.call_label(c, now) ?? "Thinking"
+        }
+    }
     // Its own line says what goes on. This one only keeps its room, so that nothing moves.
     if text == "Thinking" && is_compacting(c) { return .Some(StatusLine { text, is_hidden: true }) }
-    if !is_streaming(c) || t.is_paused(c, now) { return .Some(StatusLine { text }) }
-    if t.reply is .Some(reply) && reply.has_paused { .Some(StatusLine { text, is_hidden: true }) } else { .None }
+    if !is_streaming(c) { return .Some(StatusLine { text }) }
+    let .Some(ObservedEnd { reply: .Some(reply), .. }) = t.observed else { return .None }
+    if reply.is_paused(c, now) { return .Some(StatusLine { text }) }
+    if reply.has_paused { .Some(StatusLine { text, is_hidden: true }) } else { .None }
 }
 priv fn is_compacting(c: miso_code.protocol.chats.Conversation) -> bool {
     c.entries[c.entries.len() - 1].block is .Compaction(.Running)
@@ -169,12 +172,12 @@ fn TurnProgress.next_change(
     t: TurnProgress, c: miso_code.protocol.chats.Conversation, now: u64
 ) -> Option<u64> {
     if !(c.phase is .Working) { return .None }
-    if t.reply is .Some(reply) {
+    if t.observed is .Some(ObservedEnd { reply: .Some(reply), .. }) {
         let due = reply.changed_at + REPLY_PAUSE_MS * NS_PER_MS
         if is_answering(c) { return .None }
         if due > now { return .Some(due) }
     }
-    if is_reading_folder(c) || thought_title(c) is .Some(_) { return .None }
+    if c.turn_wait() is .ReadingFolder || thought_title(c) is .Some(_) { return .None }
     let next: Option<u64> = .None
     for call in t.calls.get_cloned(c.id)? {
         let due = call.next_change(now) ?? continue
@@ -194,19 +197,20 @@ priv fn RunningCall.next_change(call: RunningCall, now: u64) -> Option<u64> {
 
 /// Brings the line under the turn up to date. Call it when the timer of `start_status_timer` comes.
 pub fn State.update_status(mut s: State, c: miso_code.protocol.chats.Conversation, now: u64) {
-    if s.chat_id != .Some(c.id.clone()) || !(c.phase is .Working) || !(s.phase is .Working) { return }
+    if s.chat_id != .Some(c.id.clone()) || !(c.phase is .Working) || !(s.displayed_turn is .Working(_)) { return }
     s.turn_progress.observe(c, now)
-    s.set_status_line(s.turn_progress.status_line(c, now), now)
+    s.set_status_line(s.turn_progress.working_line(c, now), now)
 }
 /// Its words move over from the old ones from `now` on.
 fn State.set_status_line(mut s: State, move line: Option<StatusLine>, now: u64) {
-    if line == s.status_line { return }
+    let .Working(old) = s.displayed_turn else { return }
+    if line == old { return }
     s.transcript.set_status(if line is .Some(line) { .Some(line.row()) } else { .None }, now)
-    s.status_line = move line
+    s.displayed_turn = .Working(move line)
 }
 /// What the line under a running turn says, or nothing while it doesn't show.
 pub fn State.status_text(s: State) -> str {
-    if s.status_line is .Some(line) && !line.is_hidden { line.text.clone() } else { "" }
+    if s.displayed_turn is .Working(.Some(line)) && !line.is_hidden { line.text.clone() } else { "" }
 }
 /// How many nanoseconds to wait before the next `update_status`, unless a timer that comes before that is on its way or
 /// time alone changes nothing.

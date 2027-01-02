@@ -1,0 +1,1 @@
+- If Miso Code quits just as an agent starts working on its own, the chat now shows the interruption and accepts new messages when you return.

@@ -1,0 +1,1 @@
+- After Miso Code restarts, a subagent’s chat no longer says “Reconnecting to the model” while the subagent runs a command.

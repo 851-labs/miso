@@ -13,11 +13,13 @@ pub enum Msg {
     Revert(diff.compare.Hunk)
 }
 pub struct State {
-    priv popover: kit.PopoverState = .Closed
-    /// The file and the change that it is about.
-    priv path: str = ""
-    priv hunk: diff.compare.Hunk = diff.compare.Hunk { old_start: 0, old_count: 0, new_start: 0, new_count: 0 }
-    priv lines: diff.State = diff.State.new([], diff.Options {})
+    priv content: ChangeContent = .Closed(diff.Options { name: "Change", headers: .Hidden })
+}
+priv enum ChangeContent { Closed(diff.Options), Open(ShownChange) }
+pub struct ShownChange {
+    pub hunk: diff.compare.Hunk
+    priv lines: diff.State
+    priv popover: kit.PopoverState
 }
 /// A change of a file, with its lines before and after it.
 pub struct Change { pub path: str, pub hunk: diff.compare.Hunk, pub old: str, pub new: str }
@@ -30,38 +32,61 @@ priv const HEADER_HEIGHT: f32 = 36.0
 priv const MAX_VISIBLE_LINES: f32 = 12.0
 
 pub fn State.new() -> State { State {} }
-pub fn State.is_open(n: State) -> bool { n.popover.is_open() }
-/// The file and the change that it was opened for last.
-pub fn State.path(n: State) -> view str { n.path }
-pub fn State.hunk(n: State) -> diff.compare.Hunk { n.hunk }
+pub fn State.is_open(n: State) -> bool { n.content is .Open(_) }
+pub fn State.target(n: State) -> Option<view ShownChange> {
+    match n.content { .Open(change) => .Some(change), .Closed(_) => .None }
+}
+pub fn ShownChange.path(n: ShownChange) -> view str { n.lines.file(0).path }
+/// What Revert would put back, without the last line break.
+pub fn ShownChange.old_text(n: ShownChange) -> str {
+    std.text.join([l.text.clone() for l in n.lines.file(0).lines if l.old > 0], "\n")
+}
 /// How it shows its lines, from now on. They are in one column always, as it is too narrow for two.
 pub fn State.set_options(mut n: State, wrap: diff.Wrap, tab_width: u64, style: diff.ChangeStyle) {
-    n.lines.set_tab_width(tab_width)
-    n.lines.set_change_style(style)
-    n.lines.set_wrap(wrap)
+    n.content = match move n.content {
+        .Closed(options) => .Closed(diff.Options { wrap, tab_width, style, ..options })
+        .Open(change) => {
+            change.lines.set_tab_width(tab_width)
+            change.lines.set_change_style(style)
+            change.lines.set_wrap(wrap)
+            .Open(move change)
+        }
+    }
 }
 /// Shows a change. One that is open goes there.
 pub fn State.show(mut n: State, move change: Change) {
     let Change { path, hunk, old, new } = move change
-    n.path = move path
-    n.hunk = hunk
     // Without its last break a text would say that its file ends there.
     let old = if hunk.old_count > 0 { "$old\n" } else { "" }
     let new = if hunk.new_count > 0 { "$new\n" } else { "" }
-    let file = diff.File.of_texts(n.path, old, new)
+    let file = diff.File.of_texts(path, old, new)
     for l in mut file.lines {
         if l.old > 0 { l.old += hunk.old_start }
         if l.new > 0 { l.new += hunk.new_start }
     }
-    let (wrap, tab_width, style) = (n.lines.options.wrap, n.lines.options.tab_width, n.lines.options.style)
-    n.lines = diff.State.new([move file], diff.Options { name: "Change", headers: .Hidden, wrap, tab_width, style })
-    if !n.is_open() { n.popover = .Opening { anchor: anchor_id() } }
+    let (popover, options) = match move n.content {
+        .Closed(options) => (kit.PopoverState.Opening { anchor: anchor_id() }, move options)
+        .Open(was) => (was.popover, move was.lines.options)
+    }
+    n.content = .Open(ShownChange { hunk, lines: diff.State.new([move file], move options), popover })
 }
 /// Closes it if its change isn't there any more, as after an edit.
 pub fn State.close_if_gone(mut n: State, is_there: bool, mut cmds: ui.Cmds<Msg>) {
-    if n.is_open() && !is_there { n.popover.dismiss(mut cmds) }
+    if n.is_open() && !is_there { let _ = n.on(.Popover(.Dismiss { restore: true }), mut cmds) }
 }
 pub fn State.on(mut n: State, move m: Msg, mut cmds: ui.Cmds<Msg>) -> Option<Out> {
+    let change = match move n.content {
+        .Closed(options) => {
+            n.content = .Closed(move options)
+            return .None
+        }
+        .Open(change) => move change
+    }
+    let out = change.on(move m, mut cmds)
+    n.content = if change.popover.is_open() { .Open(move change) } else { .Closed(move change.lines.options) }
+    out
+}
+priv fn ShownChange.on(mut n: ShownChange, move m: Msg, mut cmds: ui.Cmds<Msg>) -> Option<Out> {
     match move m {
         .Popover(m) => cmds.scope({ (move m: kit.PopoverMsg) -> Msg => .Popover(m) }) { mut c =>
             n.popover.on(m, mut c)
@@ -79,7 +104,7 @@ pub fn State.on(mut n: State, move m: Msg, mut cmds: ui.Cmds<Msg>) -> Option<Out
     }
     .None
 }
-priv fn State.title(n: State) -> str {
+priv fn ShownChange.title(n: ShownChange) -> str {
     let (count, what) = if n.hunk.new_count == 0 { (n.hunk.old_count, "removed") }
         else if n.hunk.old_count == 0 { (n.hunk.new_count, "added") } else { (n.hunk.new_count, "changed") }
     if count == 1 { "1 line $what" } else { "$count lines $what" }
@@ -90,26 +115,33 @@ priv fn State.title(n: State) -> str {
 pub fn State.draw(
     n: State, place: miso_text.client.feature_api.TextPlace, p: kit.Palette, mut v: ui.View<Msg>
 ) {
-    let pop: kit.PopoverState = if place is .Unknown { .Closed } else { n.popover }
-    if n.is_open() && place is .At(r) {
+    let (pop, height): (kit.PopoverState, f32) = match n.content {
+        .Closed(_) => (.Closed, 0.0)
+        .Open(change) => (change.popover, change.lines.height())
+    }
+    if pop.is_open() && place is .At(r) {
         kit.place_styled(mut v, "mark", r, ui.Style { blocks_input: false }) { mut _v => }
     }
-    let tall = std.num.min(n.lines.height(), MAX_VISIBLE_LINES * kit.cells.CODE_LINE_HEIGHT)
+    if place is .Unknown { pop = .Closed }
+    let tall = std.num.min(height, MAX_VISIBLE_LINES * kit.cells.CODE_LINE_HEIGHT)
     let size = ui.Size { w: POPOVER_WIDTH, h: HEADER_HEIGHT + tall + kit.SPACE_S }
     let look = kit.PopoverStyle { top_inset: 0.0 }
     kit.popover(mut v, "lines", pop, size, look, p, { (m: kit.PopoverMsg) -> Msg => .Popover(m) }) { mut v, w, h =>
+        let .Open(change) = n.content else { return }
         v.stack("all", ui.Box { h: .Fill }) { mut v =>
-            kit.place(mut v, "header", ui.Rect.new(0.0, 0.0, w, HEADER_HEIGHT)) { mut v => n.draw_header(w, p, mut v) }
+            kit.place(mut v, "header", ui.Rect.new(0.0, 0.0, w, HEADER_HEIGHT)) { mut v =>
+                change.draw_header(w, p, mut v)
+            }
             let room = std.num.max(1.0, h - HEADER_HEIGHT - kit.SPACE_S)
             kit.place(mut v, "code", ui.Rect.new(0.0, HEADER_HEIGHT, w, room)) { mut v =>
                 v.scope("diff", { (move m: diff.Msg) -> Msg => .Diff(move m) }) { mut v =>
-                    n.lines.draw(p, mut v, w, room, kit.scroll.TopBars {})
+                    change.lines.draw(p, mut v, w, room, kit.scroll.TopBars {})
                 }
             }
         }
     }
 }
-priv fn State.draw_header(n: State, w: f32, p: kit.Palette, mut v: ui.View<Msg>) {
+priv fn ShownChange.draw_header(n: ShownChange, w: f32, p: kit.Palette, mut v: ui.View<Msg>) {
     let pad = ui.Insets { left: kit.SPACE_M, right: kit.SPACE_S }
     v.row(
         "bar", ui.Box { w: .Fixed(w), h: .Fixed(HEADER_HEIGHT), pad, gap: kit.SPACE_XS, align: .Center }
@@ -125,6 +157,25 @@ priv fn State.draw_header(n: State, w: f32, p: kit.Palette, mut v: ui.View<Msg>)
     }
 }
 
+test "only an open change hears its buttons and a new one uses the latest display options" {
+    let s = State.new()
+    let cmds = ui.Cmds.new<Msg>()
+    assert s.on(.Next, mut cmds) is .None
+    assert s.on(.Revert, mut cmds) is .None
+    let hunk = diff.compare.Hunk { old_start: 0, old_count: 1, new_start: 0, new_count: 1 }
+    let style = diff.ChangeStyle { indicators: .Signs }
+    s.set_options(.On, 2, style)
+    s.show(Change { path: "a", hunk, old: "a", new: "b" })
+    assert s.target() is .Some(a) && a.lines.options.wrap == .On && a.lines.options.style == style
+    s.set_options(.Off, 8, diff.ChangeStyle {})
+    s.close_if_gone(false, mut cmds)
+    s.show(Change { path: "b", hunk, old: "c", new: "d" })
+    assert s.target() is .Some(b) && b.lines.options.wrap == .Off && b.lines.options.tab_width == 8
+    let _ = s.on(.Popover(.Dismiss { restore: false }), mut cmds)
+    s.set_options(.On, 2, style)
+    s.show(Change { path: "c", hunk, old: "e", new: "f" })
+    assert s.target() is .Some(c) && c.lines.options.wrap == .On && c.lines.options.tab_width == 2
+}
 test "its title counts the new lines, or the old ones where none are left" {
     let s = State.new()
     let all: [(u64, u64, str); 4] = [
@@ -134,6 +185,6 @@ test "its title counts the new lines, or the old ones where none are left" {
         s.show(Change {
             path: "a", hunk: diff.compare.Hunk { old_start: 0, old_count, new_start: 0, new_count }, old: "old", new: "new"
         })
-        assert s.is_open() && s.title() == title
+        assert s.target() is .Some(change) && change.title() == title
     }
 }
