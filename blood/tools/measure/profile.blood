@@ -1,0 +1,100 @@
+/// Blood writes a single JSON profile on stderr alongside any diagnostics.
+namespace tools.measure
+
+@derive(std.Json) priv struct CompilerProfile {
+    profile: u64
+    peak_rss_bytes: Option<u64>
+    query: Option<QueryProfile>
+}
+@derive(std.Json) priv struct QueryProfile {
+    close_reads: Option<u64>
+    rechecked: Option<u64>
+    close: Option<CloseProfile>
+}
+@derive(std.Json) priv struct CloseProfile { route: str, reason: Option<str>, dirty_units: Option<u64> }
+
+struct Profiles {
+    runs: u64 = 0
+    peaks: Vec<u64> = []
+    reads: Vec<u64> = []
+    rechecked: Vec<u64> = []
+    dirty: Vec<u64> = []
+    routes: Vec<str> = []
+}
+
+fn Profiles.add(mut p: Profiles, stderr: str) fails { MeasureError } {
+    for line in stderr.lines() {
+        if !line.trim().starts_with("{") { continue }
+        // Diagnostics can also be JSON. A run without a valid profile fails below.
+        let sample = std.json.decode<CompilerProfile>(line) ?? continue
+        if sample.profile != 1 { fail MeasureError { reason: "Unknown compiler profile version ${sample.profile}" } }
+        p.runs += 1
+        if sample.peak_rss_bytes is .Some(bytes) { p.peaks.push(bytes) }
+        if sample.query is .Some(q) {
+            if q.close_reads is .Some(n) { p.reads.push(n) }
+            if q.rechecked is .Some(n) { p.rechecked.push(n) }
+            if q.close is .Some(c) {
+                if c.dirty_units is .Some(n) { p.dirty.push(n) }
+                let route = c.route.clone()
+                if c.reason is .Some(reason) { route.push(" ($reason)") }
+                if !p.routes.contains(route) { p.routes.push(move route) }
+            }
+        }
+        return
+    }
+    fail MeasureError { reason: "Missing or invalid Blood --self-profile-json output" }
+}
+
+priv fn profile_median(values: Vec<u64>) -> u64 {
+    let sorted = values.clone()
+    sorted.sort()
+    median(sorted)
+}
+
+/// Omit a median when the compiler did not report that counter on every run.
+fn Profiles.summary(p: Profiles) -> str {
+    if p.runs == 0 { return "No compiler samples" }
+    let parts: Vec<str> = []
+    if p.peaks.len() == p.runs {
+        let mib = std.text.fmt_f64_fixed(profile_median(p.peaks).to_f64() / 1_048_576.0, 1)
+        parts.push("peak RSS $mib MiB")
+    }
+    if p.reads.len() == p.runs { parts.push("close reads ${profile_median(p.reads)}") }
+    if p.rechecked.len() == p.runs { parts.push("rechecked ${profile_median(p.rechecked)}") }
+    if p.dirty.len() == p.runs { parts.push("dirty units ${profile_median(p.dirty)}") }
+    if !p.routes.is_empty() { parts.push(std.text.join(p.routes, " / ")) }
+    if parts.is_empty() { return "No compiler counters available" }
+    std.text.join(parts, ", ")
+}
+
+test "build profiles report independent medians and each close route once" {
+    let p = Profiles {}
+    let samples: Vec<(u64, u64, u64)> = [(4, 10, 20), (2, 60, 50), (9, 40, 2)]
+    for (peak, reads, checked) in samples {
+        p.add("""
+        warning about another file
+        {"profile":1,"mode":"on","peak_rss_bytes":${peak * 1_048_576},"query":{"close_reads":$reads,"rechecked":$checked,"close":{"route":"full","reason":"no_manifest","dirty_units":2}}}
+        """)?
+    }
+    assert p.summary() == "peak RSS 4.0 MiB, close reads 40, rechecked 20, dirty units 2, full (no_manifest)"
+}
+
+test "a delta needs no fallback reason" {
+    let p = Profiles {}
+    p.add(r#"{"profile":1,"query":{"close":{"route":"delta","reason":null,"dirty_units":1}}}"#)?
+    assert p.summary() == "dirty units 1, delta"
+}
+
+test "checks without a link plan distinguish unavailable counters from zero" {
+    let p = Profiles {}
+    p.add(r#"{"profile":1,"peak_rss_bytes":1048576,"query":{"close_reads":0,"rechecked":0}}"#)?
+    assert p.summary() == "peak RSS 1.0 MiB, close reads 0, rechecked 0"
+    p.add(r#"{"profile":1,"peak_rss_bytes":3145728}"#)?
+    assert p.summary() == "peak RSS 2.0 MiB"
+}
+
+test "malformed and unknown profiles do not contribute a sample" {
+    let p = Profiles {}
+    for bad in ["", "{", "{}", r#"{"profile":2}"#] { assert (try p.add(bad)) is .Err(_) }
+    assert p.runs == 0
+}
