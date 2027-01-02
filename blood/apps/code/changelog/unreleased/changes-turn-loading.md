@@ -1,0 +1,1 @@
+- The Changes tab clears the previous turn’s files and line counts as soon as you switch turns. All Turns now shows the latest reason changes couldn’t be recorded.

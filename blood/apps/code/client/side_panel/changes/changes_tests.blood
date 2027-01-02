@@ -29,7 +29,7 @@ priv fn waited_for(id: Option<core.RequestId>) -> core.RequestId {
     assert id is .Some(_)
     id ?? core.RequestId.new(0)
 }
-priv fn page_request(s: State) -> core.RequestId { waited_for(s.page.request_id) }
+priv fn page_request(s: State) -> core.RequestId { waited_for(s.page.patch.request_id()) }
 
 test "the page asks once for what shows, and again when that is different" {
     let server = empty_server()
@@ -49,12 +49,142 @@ test "the page asks once for what shows, and again when that is different" {
         s.on_change_answer(first, patch("late.txt"))
         assert s.page_files().is_empty()
         s.on_change_answer(page_request(s), patch("a.txt"))
-        assert s.page_files() == ["a.txt"] && s.page.added == 1 && s.page.removed == 1
+        assert s.page_files() == ["a.txt"]
+        assert s.page.patch.visible() is .Some(p) && p.added == 1 && p.removed == 1
         // The chat went back to before that turn.
         c.entries = [turn(2, "b.txt")]
         c.revision += 1
         s.update_page(c)
-        assert s.page.turn.is_empty() && s.page.request_id is .Some(_)
+        assert s.page.turn.is_empty() && s.page.patch is .Loading(_)
+    }
+    let _ = std.sync.Mutex.into_inner(move server)
+}
+test "while another turn loads the previous turn's files cannot open under its title" {
+    let server = empty_server()
+    provide { miso_code.simulation.SimulatedChats(server) } {
+        let (s, c, cmds) = (State.new(), two_turns(), ui.Cmds.new<Msg>())
+        s.show_turn(c.id, "t1")
+        s.update_page(c)
+        s.on_change_answer(page_request(s), patch("a.txt"))
+        assert s.page_files() == ["a.txt"]
+        let _ = s.on(.Page(.ShowTurn("t2")), mut cmds)
+        assert s.page.action is .None
+        s.update_page(c)
+        let second = page_request(s)
+        assert s.page.turn_title == "Turn 2"
+        assert s.on(.PageDiff(.RunFileAction { action: 0, file: 0 }), mut cmds) is .None
+        assert s.page_files().is_empty()
+        s.on_change_answer(second, patch("b.txt"))
+        assert s.on(.PageDiff(.RunFileAction { action: 0, file: 0 }), mut cmds) is .Some(.Open("b.txt"))
+    }
+    let _ = std.sync.Mutex.into_inner(move server)
+}
+struct Page { s: State, is_hidden: bool = false }
+impl ui.App<Msg> for Page {
+    fn draw(a: Page, mut v: ui.View<Msg>) {
+        if a.is_hidden { return }
+        let p = kit.palette_of(v.look())
+        a.s.draw_page(600.0, 400.0, 40.0, 0.0, p, mut v)
+    }
+    fn on(mut a: Page, m: Msg, mut cmds: ui.Cmds<Msg>) {
+        if m is .PageDiff(change) { let _ = a.s.on_page_diff(change.clone(), mut cmds) }
+    }
+}
+test "the lines keep the keyboard while another turn loads" {
+    let server = empty_server()
+    provide { miso_code.simulation.SimulatedChats(server) } {
+        let (s, c) = (State.new(), two_turns())
+        s.show_turn(c.id, "t1")
+        s.update_page(c)
+        s.on_change_answer(page_request(s), patch("a.txt"))
+        let d = kit.testing.TestWindow.open(600.0, 400.0, Page { s: move s }, kit.testing.FRAME_120HZ_NS)
+        d.click_at(300.0, 300.0)
+        let lines = d.scene.focused()
+        assert !lines.is_none()
+        d.page.s.show_turn(c.id, "t2")
+        assert d.page.s.page.turn_title == "Turn 2"
+        d.page.s.update_page(c)
+        d.redraw()
+        d.advance_ms(100)
+        assert d.scene.focused() == lines
+        d.page.s.on_change_answer(page_request(d.page.s), patch("b.txt"))
+        d.redraw()
+        d.advance_ms(100)
+        assert d.page.s.page_files() == ["b.txt"] && d.scene.focused() == lines
+    }
+    let _ = std.sync.Mutex.into_inner(move server)
+}
+/// Selects all of the lines, and says whether they look as if they have the keyboard.
+priv fn has_active_selection(mut d: kit.testing.TestWindow<Page, Msg>) -> bool {
+    d.send_msg(.PageDiff(.SelectAll))
+    d.redraw()
+    let p = kit.palette_of(d.scene.slab.v.look())
+    assert p.is_key && p.text_selection != p.text_selection_inactive
+    let fills = [m.mark.fill for m in d.scene.slab.v.decl.paints]
+    let is_active = fills.any({ fill => fill == p.text_selection })
+    assert is_active != fills.any({ fill => fill == p.text_selection_inactive })
+    is_active
+}
+test "lines that arrive after their stand-in got the keyboard look as if they have it" {
+    let server = empty_server()
+    provide { miso_code.simulation.SimulatedChats(server) } {
+        let (s, c) = (State.new(), two_turns())
+        s.update_page(c)
+        let d = kit.testing.TestWindow.open(600.0, 400.0, Page { s: move s }, kit.testing.FRAME_120HZ_NS)
+        assert d.tab_to("Changes")
+        d.page.s.on_change_answer(page_request(d.page.s), patch("a.txt"))
+        d.redraw()
+        assert has_active_selection(mut d)
+        d.page.s.show_turn(c.id, "t2")
+        d.page.s.update_page(c)
+        d.redraw()
+        d.page.s.on_change_answer(page_request(d.page.s), patch("b.txt"))
+        d.redraw()
+        assert has_active_selection(mut d)
+    }
+    let _ = std.sync.Mutex.into_inner(move server)
+}
+test "lines don’t look as if they have the keyboard after the page was hidden while it had it" {
+    let server = empty_server()
+    provide { miso_code.simulation.SimulatedChats(server) } {
+        for loads_while_hidden in [false, true] {
+            let (s, c) = (State.new(), two_turns())
+            s.show_turn(c.id, "t1")
+            s.update_page(c)
+            s.on_change_answer(page_request(s), patch("a.txt"))
+            let d = kit.testing.TestWindow.open(600.0, 400.0, Page { s: move s }, kit.testing.FRAME_120HZ_NS)
+            d.click_at(300.0, 300.0)
+            assert has_active_selection(mut d)
+            d.page.is_hidden = true
+            d.redraw()
+            if loads_while_hidden {
+                d.page.s.show_turn(c.id, "t2")
+                d.page.s.update_page(c)
+                d.page.s.on_change_answer(page_request(d.page.s), patch("b.txt"))
+            }
+            d.page.is_hidden = false
+            d.redraw()
+            assert d.scene.focused().is_none() && !has_active_selection(mut d)
+            d.click_at(300.0, 300.0)
+            assert has_active_selection(mut d)
+        }
+    }
+    let _ = std.sync.Mutex.into_inner(move server)
+}
+test "All Turns shows a new reason for missing changes even without a new snapshot" {
+    let server = empty_server()
+    provide { miso_code.simulation.SimulatedChats(server) } {
+        let s = State.new()
+        let c = miso_code.protocol.chats.Conversation { id: .new("a") }
+        s.update_page(c)
+        assert s.page.patch is .Empty("")
+        c.entries = [turn(1, "a.txt")]
+        c.set_changes("t1", miso_code.protocol.chats.TurnChanges { incomplete_reason: "No snapshot." })
+        s.update_page(c)
+        assert s.page.patch is .Empty("No snapshot.")
+        c.set_changes("t1", miso_code.protocol.chats.TurnChanges {})
+        s.update_page(c)
+        assert s.page.patch is .Empty("")
     }
     let _ = std.sync.Mutex.into_inner(move server)
 }
@@ -63,11 +193,15 @@ test "switching chats at the same revision discards late patches from the previo
     provide { miso_code.simulation.SimulatedChats(server) } {
         let (s, c) = (State.new(), two_turns())
         s.update_page(c)
+        s.on_change_answer(page_request(s), patch("a.txt"))
+        c.entries.push(turn(3, "c.txt"))
+        c.revision += 1
+        s.update_page(c)
         let previous = page_request(s)
         c.id = .new("b")
         s.update_page(c)
         let current = page_request(s)
-        assert current != previous
+        assert current != previous && s.page_files().is_empty()
         s.on_change_answer(current, patch("current.txt"))
         s.on_change_answer(previous, patch("previous.txt"))
         assert s.page_files() == ["current.txt"] && s.page.chat == c.id
@@ -75,21 +209,63 @@ test "switching chats at the same revision discards late patches from the previo
     let _ = std.sync.Mutex.into_inner(move server)
 }
 
-test "a page that failed asks again with Try Again, or once the chat has something new" {
+priv fn line_in_sight(s: State, file: u64) -> Option<u64> {
+    let patch = s.page.patch.visible()?
+    patch.lines.number_in_sight(file)
+}
+test "refreshing a turn keeps folded files and the line in sight, even across a second request" {
+    let server = empty_server()
+    provide { miso_code.simulation.SimulatedChats(server) } {
+        let (s, c, cmds) = (State.new(), two_turns(), ui.Cmds.new<Msg>())
+        c.prefix.first = 1
+        s.show_turn(c.id, "t1")
+        s.update_page(c)
+        let first = "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n"
+        let text = "${first}--- a/b.txt\n+++ b/b.txt\n@@ -0,0 +1,80 @@\n${std.text.repeat("+line\n", 80)}"
+        s.on_change_answer(page_request(s), .Patch(text.clone()))
+        let _ = s.on(.PageDiff(.Toggle(0)), mut cmds)
+        c.snapshot_revision += 1
+        c.revision += 1
+        s.update_page(c)
+        let previous = page_request(s)
+        let _ = s.on(.Page(.SetSideBySide(true)), mut cmds)
+        let _ = s.on(.PageDiff(.ScrollY(.ScrollTo(400.0))), mut cmds)
+        assert page_request(s) == previous
+        let line = line_in_sight(s, 1) ?? 0
+        assert line > 1
+        c.snapshot_revision += 1
+        c.revision += 1
+        s.update_page(c)
+        s.on_change_answer(previous, .Failed("Too late."))
+        s.on_change_answer(page_request(s), .Patch(move text))
+        assert s.page.patch.visible() is .Some(p) && p.lines.options.layout is .Split
+        assert line_in_sight(s, 1) == .Some(line)
+        let _ = s.on(.PageDiff(.ScrollY(.ScrollTo(0.0))), mut cmds)
+        assert line_in_sight(s, 0) is .None && line_in_sight(s, 1) == .Some(1)
+    }
+    let _ = std.sync.Mutex.into_inner(move server)
+}
+test "a failed refresh drops the files and asks again with Try Again or when the chat changes" {
     let server = empty_server()
     provide { miso_code.simulation.SimulatedChats(server) } {
         let (s, c, cmds) = (State.new(), two_turns(), ui.Cmds.new<Msg>())
         s.update_page(c)
+        s.on_change_answer(page_request(s), patch("a.txt"))
+        c.entries.push(turn(3, "c.txt"))
+        c.revision += 1
+        s.update_page(c)
+        assert s.page_files() == ["a.txt"]
         s.on_change_answer(page_request(s), .Failed("The folder is gone."))
         s.update_page(c)
-        assert s.page.request_id is .None && s.page.message == "The folder is gone."
+        assert s.page.patch is .Failed("The folder is gone.")
         let _ = s.on(.Page(.Retry), mut cmds)
         s.update_page(c)
-        assert !s.page.has_failed
+        assert s.page.patch is .Loading(_)
         s.on_change_answer(page_request(s), .Failed("The folder is gone."))
         c.revision += 1
         s.update_page(c)
-        assert s.page.request_id is .Some(_)
+        s.on_change_answer(page_request(s), .Patch(""))
+        assert s.page.patch is .Empty("")
     }
     let _ = std.sync.Mutex.into_inner(move server)
 }
@@ -133,6 +309,39 @@ test "the question opens with the answer to the last request, and the page keeps
     let _ = std.sync.Mutex.into_inner(move server)
 }
 
+test "Undo becomes Redo only when every file of the selected turn was undone" {
+    let server = empty_server()
+    provide { miso_code.simulation.SimulatedChats(server) } {
+        let (s, c, cmds) = (State.new(), two_turns(), ui.Cmds.new<Msg>())
+        c.entries = [turn(1, "a.txt")]
+        let changes = c.all_changes()
+        changes.files.push(miso_code.protocol.chats.FileChange { path: "b.txt" })
+        c.set_changes("t1", move changes)
+        s.show_turn(c.id, "t1")
+        c.mark_undone("t1", ["a.txt"], false)
+        s.update_page(c)
+        assert s.page.action == .Some(.Undo)
+        c.mark_undone("t1", ["b.txt"], false)
+        s.update_page(c)
+        assert s.page.action == .Some(.Redo)
+        let _ = s.on(.Page(.Undo), mut cmds)
+        assert s.undo.preview is .Some(asked) && asked.target.is_redo && asked.target.selection.turn == "t1"
+        let entries = std.mem.replace(mut c.entries, [])
+        c.prefix.first = 1
+        c.revision += 1
+        s.update_page(c)
+        assert s.page.turn_title == "Turn 1" && s.page.action is .None
+        c.entries = move entries
+        c.prefix.first = 0
+        c.revision += 1
+        s.update_page(c)
+        assert s.page.turn_title == "Turn 1" && s.page.action == .Some(.Redo)
+        s.show_turn(c.id, "")
+        s.update_page(c)
+        assert s.page.action is .None && s.page.patch is .Empty("")
+    }
+    let _ = std.sync.Mutex.into_inner(move server)
+}
 test "an undo that fails late says so about itself, and not in place of a newer question" {
     let server = empty_server()
     provide { miso_code.simulation.SimulatedChats(server) } {
@@ -196,7 +405,7 @@ test "all turns asks the server even when only earlier pages contain changes" {
         c.entries = []
         c.revision += 1
         s.update_page(c)
-        assert s.page.turn == "t1" && s.page.turn_title == "Turn 1" && !s.page.can_undo
+        assert s.page.turn == "t1" && s.page.turn_title == "Turn 1" && s.page.action is .None
         let old = page_request(s)
         s.show_turn(c.id, "")
         s.update_page(c)
