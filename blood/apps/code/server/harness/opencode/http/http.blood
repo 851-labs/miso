@@ -62,7 +62,7 @@ pub fn OpenCodeServer.send(s: OpenCodeServer, request: miso_code.server.harness.
         }
     }
     if !stream.decoder.is_whole() { fail std.sys.IoError { kind: .UnexpectedEof, path: request.path.clone() } }
-    HttpResponse { status: stream.decoder.status, body: std.text.from_utf8_lossy(body.view_of()) }
+    HttpResponse { status: stream.decoder.status(), body: std.text.from_utf8_lossy(body.view_of()) }
 }
 
 /// Why nobody can hear the events of a server.
@@ -82,10 +82,10 @@ pub fn OpenCodeServer.open_events(
     let fd = s.start_request(request, true) ?? fail EventsError.NoResponse
     let stream = EventStream.new(move fd) ?? fail EventsError.NoResponse
     let deadline_ms = worker.now_ms() + RESPONSE_TIMEOUT_MS
-    while stream.decoder.status == 0 && worker.now_ms() < deadline_ms {
+    while stream.decoder.status() == 0 && worker.now_ms() < deadline_ms {
         if !(stream.read(mut output, RESPONSE_TIMEOUT_MS * 1_000_000) ?? false) { break }
     }
-    let status = stream.decoder.status
+    let status = stream.decoder.status()
     if status == 200 { return stream }
     EventStream.close(move stream)
     if status == 0 { fail EventsError.NoResponse }
@@ -108,7 +108,7 @@ pub fn EventStream.new(
     errdefer { let _ = try std.sys.Poll.close(mut poll) }
     let how = std.sys.Interest.of(.Readable)
     std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, how)?
-    EventStream { fd, poll, unparsed: std.bytes.Bytes.new(), decoder: ChunkedDecoder {} }
+    EventStream { fd, poll, unparsed: std.bytes.Bytes.new(), decoder: .Headers }
 }
 pub fn EventStream.close(move e: EventStream) needs { std.sys.Net, std.sys.Poll } {
     let e = move e
@@ -124,70 +124,91 @@ pub fn EventStream.read(mut e: EventStream, mut out: std.bytes.Bytes, wait_ns: u
     if ready.is_empty() { return true }
     if std.sys.Net.recv_upto(e.fd, mut e.unparsed, READ_BYTES)? == 0 { return false }
     e.decoder.decode(mut e.unparsed, mut out)
-    !e.decoder.is_complete
+    !e.decoder.is_complete()
 }
 
 /// Takes the pieces of an answer apart.
-pub struct ChunkedDecoder {
-    /// Zero until the head is there.
-    priv status: u64 = 0
-    priv is_complete: bool = false
-    priv is_chunked: bool = false
-    /// How much of the current piece is still to come, or of the whole.
-    priv remaining_bytes: Option<u64> = .None
+@derive(Copy) pub enum ChunkedDecoder { Headers, Body { status: u64, framing: Framing } }
+/// How much of the body is still to come.
+@derive(Copy) enum Framing {
+    /// It goes on until the other side closes.
+    UntilClose
+    Fixed(u64)
+    /// The line with the size of the next piece comes, after the empty one that ends a piece.
+    ChunkSize
+    Chunk(u64)
+    Complete
 }
+/// Zero until the head is there.
+priv fn ChunkedDecoder.status(p: ChunkedDecoder) -> u64 { if p is .Body { status, .. } { status } else { 0 } }
+priv fn ChunkedDecoder.is_complete(p: ChunkedDecoder) -> bool { p is .Body { framing: .Complete, .. } }
 /// Whether nothing is missing if the other side closes now.
-priv fn ChunkedDecoder.is_whole(p: ChunkedDecoder) -> bool {
-    p.is_complete || p.status > 0 && !p.is_chunked && p.remaining_bytes is .None
-}
+priv fn ChunkedDecoder.is_whole(p: ChunkedDecoder) -> bool { p is .Body { framing: .Complete | .UntilClose, .. } }
 priv fn ChunkedDecoder.decode(mut p: ChunkedDecoder, mut raw: std.bytes.Bytes, mut out: std.bytes.Bytes) {
-    if p.status == 0 {
+    if p is .Headers {
         let end = std.bytes.find(raw, 0, raw.len(), std.bytes.of_str("\r\n\r\n"))
         if end >= raw.len() { return }
-        p.parse_headers(std.text.lower(std.text.from_utf8_lossy(raw.view_range(0, end))))
+        p = parse_headers(std.text.lower(std.text.from_utf8_lossy(raw.view_range(0, end))))
         raw.consume(end + 4)
     }
-    while !p.is_complete && raw.len() > 0 {
-        if p.remaining_bytes is .Some(left) && left > 0 {
-            let n = std.num.min(left, raw.len())
-            out.push_bytes(raw.view_range(0, n))
-            raw.consume(n)
-            p.remaining_bytes = .Some(left - n)
-            if left == n && !p.is_chunked { p.is_complete = true }
-            continue
-        }
-        if !p.is_chunked {
-            // It goes on until the other side closes.
-            out.push_bytes(raw.view_of())
-            raw.consume(raw.len())
-            return
-        }
-        let end = std.bytes.find_byte(raw, 0, raw.len(), '\n')
-        if end >= raw.len() { return }
-        let line = std.text.from_utf8_lossy(raw.view_range(0, end)).trim()
-        raw.consume(end + 1)
-        // Each piece ends with an empty line.
-        if line.is_empty() { continue }
-        let size = std.num.parse_u64_radix(line, 16) ?? 0
-        p.remaining_bytes = .Some(size)
-        if size == 0 { p.is_complete = true }
-    }
+    let .Body { status, framing } = p else { return }
+    while raw.len() > 0 && framing.decode(mut raw, mut out) {}
+    p = .Body { status, framing }
 }
-priv fn ChunkedDecoder.parse_headers(mut p: ChunkedDecoder, head: str) {
+/// Takes one piece, or the size of one. False if more has to come first, or nothing does.
+priv fn Framing.decode(mut f: Framing, mut raw: std.bytes.Bytes, mut out: std.bytes.Bytes) -> bool {
+    match f {
+        .UntilClose => {
+            let _ = take_bytes(raw.len(), mut raw, mut out)
+        }
+        .Fixed(left) => {
+            let rest = take_bytes(left, mut raw, mut out)
+            f = if rest == 0 { .Complete } else { .Fixed(rest) }
+        }
+        .Chunk(left) => {
+            let rest = take_bytes(left, mut raw, mut out)
+            f = if rest == 0 { .ChunkSize } else { .Chunk(rest) }
+        }
+        .ChunkSize => {
+            let end = std.bytes.find_byte(raw, 0, raw.len(), '\n')
+            if end >= raw.len() { return false }
+            let line = std.text.from_utf8_lossy(raw.view_range(0, end)).trim()
+            raw.consume(end + 1)
+            // Each piece ends with an empty line.
+            if line.is_empty() { return true }
+            let size = std.num.parse_u64_radix(line, 16) ?? 0
+            f = if size == 0 { .Complete } else { .Chunk(size) }
+        }
+        .Complete => return false
+    }
+    true
+}
+/// Moves up to so many bytes, and gives how many of them are still to come.
+priv fn take_bytes(count: u64, mut raw: std.bytes.Bytes, mut out: std.bytes.Bytes) -> u64 {
+    let n = std.num.min(count, raw.len())
+    out.push_bytes(raw.view_range(0, n))
+    raw.consume(n)
+    count - n
+}
+priv fn parse_headers(head: str) -> ChunkedDecoder {
+    let status: u64 = 0
+    let length: Option<u64> = .None
+    let is_chunked = false
     for line in std.text.lines(head) {
-        if p.status == 0 {
+        if status == 0 {
             let words = std.text.split_whitespace(line)
-            p.status = if words.len() > 1 { std.num.parse_u64_radix(words[1], 10) ?? 500 } else { 500 }
+            status = if words.len() > 1 { std.num.parse_u64_radix(words[1], 10) ?? 500 } else { 500 }
             continue
         }
-        if line.starts_with("transfer-encoding:") && line.contains("chunked") { p.is_chunked = true }
-        if (try line.strip_prefix("content-length:")) is .Ok(length) {
-            let size = std.num.parse_u64_radix(length.trim(), 10) ?? 0
-            p.remaining_bytes = .Some(size)
-            if size == 0 { p.is_complete = true }
+        if line.starts_with("transfer-encoding:") && line.contains("chunked") { is_chunked = true }
+        if (try line.strip_prefix("content-length:")) is .Ok(text) {
+            length = .Some(std.num.parse_u64_radix(text.trim(), 10) ?? 0)
         }
     }
-    if p.status == 204 { p.is_complete = true }
+    let framing: Framing = if status == 204 || length == .Some(0) { .Complete } else if is_chunked { .ChunkSize } else {
+        match length { .Some(size) => .Fixed(size), .None => .UntilClose }
+    }
+    .Body { status, framing }
 }
 /// The JSON in the lines of a stream of events. The others only say that it is still there.
 pub fn event_json(line: str) -> Option<str> {
@@ -195,12 +216,12 @@ pub fn event_json(line: str) -> Option<str> {
 }
 
 priv fn decode_all(pieces: [str]) -> (u64, str, bool) {
-    let (p, raw, out) = (ChunkedDecoder {}, std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let (p, raw, out) = (ChunkedDecoder.Headers, std.bytes.Bytes.new(), std.bytes.Bytes.new())
     for piece in pieces {
         raw.push_str(piece)
         p.decode(mut raw, mut out)
     }
-    (p.status, std.text.from_utf8_lossy(out.view_of()), p.is_complete)
+    (p.status(), std.text.from_utf8_lossy(out.view_of()), p.is_complete())
 }
 test "an answer comes out whole, whatever pieces it came in" {
     let cut = "HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n5\r\nda\r\n:\r\nA\r\n0123456789\r\n0\r\n\r\n"
@@ -209,15 +230,20 @@ test "an answer comes out whole, whatever pieces it came in" {
     assert decode_all(one_by_one) == (200, "da\r\n:0123456789", true)
     assert decode_all(["HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\n\r\nno", "pe"]) == (404, "nope", true)
     assert decode_all(["HTTP/1.1 204 No Content\r\n\r\n"]) == (204, "", true)
+    assert decode_all(["HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", "next"]) == (200, "", true)
+    assert decode_all(["HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nno", "next"]) == (200, "no", true)
     assert decode_all(["HTTP/1.1 200 OK\r\n\r\nand", " on"]) == (200, "and on", false)
 }
 test "an answer that breaks off is none" {
     for (said, is_whole) in [
         ("", false), ("HTTP/1.1 200 OK\r\nContent-Le", false), ("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nno", false)
         ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n", false)
+        ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel", false)
+        ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0", false)
+        ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", false)
         ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nno", true), ("HTTP/1.1 200 OK\r\n\r\nno", true)
     ] {
-        let (p, raw, out) = (ChunkedDecoder {}, std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        let (p, raw, out) = (ChunkedDecoder.Headers, std.bytes.Bytes.new(), std.bytes.Bytes.new())
         raw.push_str(said)
         p.decode(mut raw, mut out)
         assert p.is_whole() == is_whole
