@@ -1,0 +1,1 @@
+- In a narrow window, Toggle Sidebar now always shows the sidebar. It stayed hidden when the inspector came back into its place.
