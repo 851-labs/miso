@@ -33,6 +33,7 @@ Start with what a person does. In a window, the feature owns what it shows and h
 | Follow a complete action | [Send a message in Miso Code](docs/STRUCTURE.md#follow-a-message-in-miso-code), from the draft to the server and back |
 | Add a feature | [Find in Project in Miso Text](docs/STRUCTURE.md#a-feature), including the panel, service, connection and worker |
 | Reuse code across apps | [Shared packages by task](pkg/README.md) and [when to add a package](docs/STRUCTURE.md#shared-packages) |
+| Decide where a change belongs | [Why each package exists](docs/PACKAGES.md), and which callers or resources justify each boundary |
 | Choose a service boundary | [Services and layers](docs/SERVICES.md), with settings on disk and in memory |
 | Draw a control | [Kit controls and their Pixelbook examples](pkg/kit/README.md) and [design rules](docs/DESIGN.md) |
 | Test an interaction | [Selecting tests](docs/TOOLS.md#while-you-work-on-a-part), [running without a window](docs/TOOLS.md#without-a-window) and [comparing pictures](docs/TOOLS.md#pictures) |
