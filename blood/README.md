@@ -46,6 +46,7 @@ Open the repository root in VS Code and open a Blood file. Run **Tasks: Run Task
 
 - **Trace services in this file** lists requirements, candidate providers and installation sites. To narrow the results, select a name such as `Settings.set` in [settings.blood](pkg/settings/settings.blood) and run **Trace selected function or service**. Command-click a source location in the terminal to open it.
 - **Observe selected service in a test** runs one ordinary test in a temporary copy. With `Settings.set` selected, enter `settings.settings in memory keep the file contract`. The last section lists which candidate operations ran anywhere in the test. It cannot attribute each call to one caller.
+- **Observe selected service in a sample app** builds a private copy of Code or Text and runs it headlessly with sample data. The report separates layers installed in `main` from operations called during startup and shutdown. Allow time for a fresh build.
 - **Show packages affected by this file** separates production callers from test-only callers.
 - **Check this file locally** checks the saved file in the open checkout. It can reuse the previous check without waiting for a shared test folder.
 - **Explain push tests for this file** shows which tests the hook would choose.
