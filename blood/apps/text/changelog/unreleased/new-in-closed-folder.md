@@ -1,0 +1,1 @@
+- In Files, a new file or folder in a folder that was never opened shows at once, together with what else is in that folder.
