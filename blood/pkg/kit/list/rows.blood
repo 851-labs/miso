@@ -45,13 +45,17 @@ struct Rows {
     /// Where it was taken, in the window.
     x: f32
     y: f32
-    /// Neither Shift nor Command was held.
-    has_no_modifiers: bool
-    /// It was selected among others, and is selected alone unless this becomes a drag.
-    deselects_others_on_release: bool = false
-    has_moved: bool = false
+    outcome: PressOutcome
     /// The row went away under the pointer.
     is_removed: bool = false
+}
+@derive(Copy) priv enum PressOutcome {
+    Click
+    /// Keep the others selected until release in case the rows are dragged together.
+    SelectOnly
+    /// A modified press or a double click has already acted.
+    Ignore
+    Moved
 }
 
 /// `Beside`: a double click with Command, for something that opens in a tab.
@@ -130,7 +134,7 @@ fn Rows.row_id(r: Rows, key: u64) -> ui.Id { r.focus_id().child("row").index(key
 fn Rows.count(r: Rows) -> u64 { r.heights.count() }
 
 /// Whether a row of it is dragged. The list has to be drawn until that ends, because the row has the pointer.
-fn Rows.is_dragging(r: Rows) -> bool { r.can_drag && r.press is .Some(g) && g.has_moved }
+fn Rows.is_dragging(r: Rows) -> bool { r.can_drag && r.press is .Some(g) && g.outcome is .Moved }
 
 /// Other rows, or other heights. `to` says which number an old row has now, or that it is gone: what is selected
 /// and what is dragged go along.
@@ -289,38 +293,32 @@ fn Rows.on<M>(
             r.type_ahead.clear()
             if row >= r.count() { return .None }
             let plain = !mods.cmd && !mods.shift
-            let deselects_others = plain && clicks < 2 && r.selection.contains(row) && r.selection.count() > 1
-            r.press = .Some(
-                RowPress { row, x, y, has_no_modifiers: plain, deselects_others_on_release: deselects_others }
-            )
+            let outcome: PressOutcome = if !plain || clicks == 2 { .Ignore }
+            else if clicks < 2 && r.selection.contains(row) && r.selection.count() > 1 { .SelectOnly }
+            else { .Click }
+            r.press = .Some(RowPress { row, x, y, outcome })
             if clicks == 2 && mods.cmd && !mods.shift {
                 // The first click may have taken it out.
                 r.selection.select_only(row)
                 return .Some(.Opened { row, source: .PointerWithCommand })
             }
-            if clicks == 2 && plain {
-                // Letting go of it isn't a click of its own.
-                r.press = .Some(RowPress { row, x, y, has_no_modifiers: false })
-                return .Some(.Opened { row, source: .Pointer })
-            }
-            if deselects_others { return .None }
+            if clicks == 2 && plain { return .Some(.Opened { row, source: .Pointer }) }
+            if outcome is .SelectOnly { return .None }
             r.selection.press(row, mods)
             return .Some(.SelectionChanged(.Pointer))
         }
         .Drag { x, y, row, list } => return r.on_drag(x, y, row, list, now, row_info)
         .Release { x, y } => {
-            let .Some(g) = r.press else { return .None }
-            r.press = .None
-            if g.has_moved && r.can_drag { return .Some(.DragMoved(.Drop { x, y })) }
-            if g.has_moved || !g.has_no_modifiers { return .None }
-            if g.deselects_others_on_release { r.selection.select_only(g.row) }
-            return .Some(.Clicked { row: g.row, deselected_others: g.deselects_others_on_release })
+            let g = std.mem.replace(mut r.press, .None)?
+            match g.outcome {
+                .Moved => return if r.can_drag { .Some(.DragMoved(.Drop { x, y })) } else { .None }
+                .Ignore => return .None
+                .SelectOnly => r.selection.select_only(g.row)
+                .Click => {}
+            }
+            return .Some(.Clicked { row: g.row, deselected_others: g.outcome is .SelectOnly })
         }
-        .Cancel => {
-            let .Some(g) = r.press else { return .None }
-            r.press = .None
-            if g.has_moved && r.can_drag { return .Some(.DragMoved(.Cancel)) }
-        }
+        .Cancel => return r.cancel_press()
         .AutoScroll { speed, now: at } => {
             let since = at.saturating_sub(r.last_autoscroll_ns)
             r.last_autoscroll_ns = at
@@ -363,22 +361,31 @@ fn is_scroll_end(phase: ui.ScrollPhase, momentum: ui.ScrollPhase) -> bool {
 
 priv const AUTOSCROLL_MAX_GAP_NS: u64 = 100_000_000
 
+priv fn Rows.cancel_press(mut r: Rows) -> Option<RowsOut> {
+    let dragging = r.is_dragging()
+    r.press = .None
+    if dragging { .Some(.DragMoved(.Cancel)) } else { .None }
+}
+
 /// The pointer took the pressed row along.
 priv fn Rows.on_drag(
     mut r: Rows, x: f32, y: f32, row: ui.Rect, list: f32, now: u64, row_info: u64 -> Row,
 ) -> Option<RowsOut> {
-    let .Some(g) = r.press else { return .None }
-    let threshold = kit.reorder.DRAG_THRESHOLD
-    if !g.has_moved && (x - g.x).abs() < threshold && (y - g.y).abs() < threshold { return .None }
-    r.press = .Some(RowPress { has_moved: true, deselects_others_on_release: false, ..g })
-    if r.can_drag {
-        if g.has_moved { return .Some(.DragMoved(.Move { x, y })) }
+    let g = r.press?
+    if g.outcome is .Moved {
+        if r.can_drag { return .Some(.DragMoved(.Move { x, y })) }
+    } else {
+        let threshold = kit.reorder.DRAG_THRESHOLD
+        if (x - g.x).abs() < threshold && (y - g.y).abs() < threshold { return .None }
         // Command took the row out with this press.
-        if !r.selection.contains(g.row) {
+        if r.can_drag && !r.selection.contains(g.row) {
             r.press = .None
             return .None
         }
-        return .Some(.DragStarted { row: g.row, start: DragStart { from: row, start_x: g.x, start_y: g.y, x, y } })
+        r.press = .Some(RowPress { outcome: .Moved, ..g })
+        if r.can_drag {
+            return .Some(.DragStarted { row: g.row, start: DragStart { from: row, start_x: g.x, start_y: g.y, x, y } })
+        }
     }
     if r.count() == 0 || !r.selection.allows_multiple { return .None }
     let at = list - r.content_top(now)
@@ -403,10 +410,7 @@ priv fn Rows.on_key(
             r.reveal(to, now)
             return .Some(.SelectionChanged(.Keyboard))
         }
-        .Escape => if r.press is .Some(g) {
-            r.press = .None
-            return if g.has_moved && r.can_drag { .Some(.DragMoved(.Cancel)) } else { .None }
-        }
+        .Escape => if r.press is .Some(_) { return r.cancel_press() }
         .Enter => if r.selection.focused_row() is .Some(i) && row_info(i).is_selectable {
             return .Some(.Opened { row: i, source: .Keyboard })
         }
