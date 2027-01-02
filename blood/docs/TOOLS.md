@@ -30,6 +30,7 @@
 ./b hot [flags]              # open Pixelbook and load every saved change into it
 ./b speed [code|text]        # how fast and how large the apps are, against the baseline, about a minute each
 sh scripts/tool.sh measure   # time clean and incremental builds of Pixelbook
+sh scripts/tool.sh measure --warm 5  # median and p95 time for common development commands
 ./b headers                  # write the headers that C and Metal share with Blood
 ./b sanitize [asan|ubsan|tsan] [path ...]  # memory errors, undefined behavior and data races in our C
 ./b tree text                # what each package of an app is, or of all apps without a name
@@ -282,5 +283,7 @@ A section that crashes or never opens doesn't stop the others. The sheet and the
 A change takes about 2.5 s to show on a busy M-series Mac. Pixelbook keeps the window, the selected section and the choices in `WindowSession`. Each build recreates the catalog, drawing functions and measurements. If `WindowSession` changes shape, the window reopens the same section with the same appearance. Changes to C code, to the fields of `Handover` in `pkg/dev_tools/hot.blood` or to packages' settings need a restart. A change that doesn't compile prints the error and leaves the window as it was.
 
 ## Build times
+
+`sh scripts/tool.sh measure --warm 5` times the actual `./b` commands in this checkout for package dependencies, service providers, a package check, one test and a small package of tests. Each command runs once to warm the caches before the five timed runs. This includes any wait for shared test folders. Compare against `MISO_IN_PLACE=1 sh scripts/tool.sh measure --warm 5` to measure with local caches only. The 95th percentile is the slowest run for fewer than 20 samples.
 
 `sh scripts/tool.sh measure 5` times two clean builds of Pixelbook and five runs of each incremental command in a private copy. It first measures a build with no changes. Then it changes the gap in Pixelbook’s springs example or the press duration in `kit`, one value at a time. It reports the median and range for each command. Compare runs with a similar machine load.
