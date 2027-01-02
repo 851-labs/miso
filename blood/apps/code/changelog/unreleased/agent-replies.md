@@ -1,0 +1,1 @@
+- Late or repeated agent replies no longer end a different prompt or confirm a queued message in another chat.

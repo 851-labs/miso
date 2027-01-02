@@ -1,0 +1,45 @@
+/// A failed writer must release the reader even if the worker has stopped accepting jobs.
+namespace worker.ipc
+
+@tag("live") @timeout(ms: 10_000) test "an unsendable answer cancels the sender waiting for room" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, SocketPairStarter(1), ChannelWake } {
+        let (client, server) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move client)
+        let jobs = std.sync.Channel.new<u64>(1)
+        defer std.sync.Channel.release(move jobs)
+        let sender = jobs.sink()
+        defer std.sync.Sink.release(move sender)
+        assert jobs.try_send(1) is .Ok(_)
+        let out = std.bytes.Bytes.new()
+        assert write_message(mut out, 2u64, MAX_MESSAGE_BYTES)
+        assert (try std.sys.Net.send(client, out)) is .Ok(_)
+        let connection = Connection { fd: move server, reader: FrameReader {}, max_message_bytes: 1 }
+        let cancelled = std.sync.Atomic.new<bool>(false)
+        serve_requests<u64, str>(
+            move connection, { _ => "short" }
+            { move job =>
+                // No receiver drains the first job. Only cancellation can release this send.
+                worker.Wake.notify()
+                let sent = sender.send(move job) is .Ok(_)
+                cancelled.store(!sent, .SeqCst)
+                sent
+            }
+            // Even the shortened reply needs more than one byte.
+            { => (0, ["full answer"]) }
+        )
+        assert cancelled.load(.SeqCst)
+        assert jobs.try_recv() is .Ok(1)
+        assert jobs.try_recv() is .Err(_)
+    }
+}
+
+@tag("live") @timeout(ms: 10_000) test "duplicate wakeups leave a single signal and an idle worker waits" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ChannelWake } {
+        for _ in 0..10 { worker.Wake.notify() }
+        assert WakeSignal.wait()
+        let extra: Option<bool> = try { with_timeout(std.time.millis(20)) { WakeSignal.wait() } }
+        assert extra != .Some(true)
+        worker.Wake.notify()
+        assert WakeSignal.wait()
+    }
+}

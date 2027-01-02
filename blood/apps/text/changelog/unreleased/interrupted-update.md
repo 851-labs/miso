@@ -1,0 +1,1 @@
+- If an update is interrupted, Miso Text stays in place. A waiting update won’t overwrite a newer version you installed manually.

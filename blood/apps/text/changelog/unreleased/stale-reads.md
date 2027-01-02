@@ -1,0 +1,1 @@
+- Saving a file keeps the latest text in its tab when an older read arrives late. Miso Text still shows changes another app made during the save.

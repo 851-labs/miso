@@ -1,0 +1,1 @@
+- Selected text in the terminal stays selected when the window changes size.

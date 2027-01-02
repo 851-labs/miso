@@ -92,6 +92,13 @@ pub fn supervise(folder: str, program: Program) needs {
     if std.sys.Fs.exists("$folder/cancelled") ?? true { return }
     let commands = LogReader.open("$folder/in") ?? return
     defer LogReader.close(move commands)
+    // The server can stop the program while its supervisor is still starting. Record an explicit
+    // stop as an exit so the next server cannot replay the prompt as an unclaimed launch.
+    let pending = commands.take_commands()
+    for command in pending {
+        if command is .Kill { return write_exit(folder, "") }
+        if command is .Abandon { return remove_folder(folder) }
+    }
     let cmd = std.sys.command(program.path)
     cmd.args = program.args.clone()
     cmd.env = program.env.clone()
@@ -104,7 +111,7 @@ pub fn supervise(folder: str, program: Program) needs {
         .Ok(child) => move child
         .Err(e) => return write_exit(folder, "$e")
     }
-    match follow_commands(folder, mut child, mut commands) {
+    match follow_commands(folder, mut child, mut commands, move pending) {
         // What it leaves running goes on, such as a server that the person asked for.
         .Exited => { let _ = try std.sys.IoChild.close_exit(move child) }
         .Killed => std.sys.IoChild.abort(move child)
@@ -164,17 +171,19 @@ priv fn ChildInput.flush(mut input: ChildInput, mut child: std.sys.IoChild, now_
 }
 
 /// Does what the server asks for until the program is gone, or has to go.
-priv fn follow_commands(folder: str, mut child: std.sys.IoChild, mut commands: LogReader) -> ExitCause
-    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, ServerControl } {
+priv fn follow_commands(
+    folder: str, mut child: std.sys.IoChild, mut commands: LogReader, move pending: Vec<ProcessCommand>
+) -> ExitCause needs { std.sys.Process, std.sys.Fs, std.sys.Clock, ServerControl } {
     let input = ChildInput {}
     let last = worker.now_ms()
     let check_input_ms = last + ALIVE_CHECK_MS
     let server = ServerWatch.new(last)
     loop {
-        for line in commands.take_lines() {
+        // On the first pass include stops received during spawn before writing the initial prompt.
+        pending.append_move(commands.take_commands())
+        for command in move std.mem.take(mut pending) {
             last = worker.now_ms()
-            // A line that a server wrote only half of is written again by the next one.
-            match move (std.json.decode<ProcessCommand>(line) ?? continue) {
+            match move command {
                 .Send { text, .. } => if input.deadline_ms is .None { input.messages.push_back(move text) }
                 .CloseInput => input.finish(last)
                 .Kill => return .Killed
@@ -224,17 +233,19 @@ fn LogReader.read(mut t: LogReader, mut into: std.bytes.Bytes) -> u64 needs { st
     t.position += n
     n
 }
-/// The whole lines that are new.
-priv fn LogReader.take_lines(mut t: LogReader) -> Vec<str> needs { std.sys.Fs } {
+/// Read whole commands, keeping an incomplete line for the next read.
+priv fn LogReader.take_commands(mut t: LogReader) -> Vec<ProcessCommand> needs { std.sys.Fs } {
     let rest = std.mem.replace(mut t.partial_line, std.bytes.Bytes.new())
     while t.read(mut rest) > 0 {}
-    let out: Vec<str> = []
+    let out: Vec<ProcessCommand> = []
     let at: u64 = 0
     loop {
         let end = std.bytes.find_byte(rest, at, rest.len(), '\n')
         if end >= rest.len() { break }
-        out.push(std.text.from_utf8_lossy(rest.view_range(at, end)))
+        let line = std.text.from_utf8_lossy(rest.view_range(at, end))
         at = end + 1
+        // The writer invalidates a failed append with a non-JSON suffix before writing another command.
+        out.push(std.json.decode<ProcessCommand>(line) ?? continue)
     }
     rest.consume(at)
     t.partial_line = move rest
