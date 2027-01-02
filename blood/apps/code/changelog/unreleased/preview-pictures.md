@@ -1,1 +1,0 @@
-- After you close some tabs, HTML previews can show through menus again even if you had many pages open.

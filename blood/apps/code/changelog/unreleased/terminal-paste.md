@@ -1,1 +1,0 @@
-- The terminal tab now shows an alert when a paste fills the input queue or a program stops accepting input.

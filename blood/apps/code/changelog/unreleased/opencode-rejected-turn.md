@@ -1,1 +1,0 @@
-- In Miso Code, you can send another message after OpenCode refuses a request while a background task is running.

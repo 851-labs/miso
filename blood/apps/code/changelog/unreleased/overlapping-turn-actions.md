@@ -1,1 +1,0 @@
-- Rewind keeps each message in its own chat even when you start another rewind or fork. A fork that finishes after you switch chats leaves you where you are.

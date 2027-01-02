@@ -1,1 +1,0 @@
-- If the connection drops while you take a waiting message out to edit it, the message returns to the message box once, even when a save confirmation arrives late.

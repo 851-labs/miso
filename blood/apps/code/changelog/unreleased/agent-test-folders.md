@@ -1,1 +1,0 @@
-- Testing agents at the same time in Settings gives each one its own empty folder.

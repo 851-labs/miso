@@ -1,1 +1,0 @@
-- Long chats open with recent messages. Choose Earlier messages to read back and Latest to return. If an item is too large, a notice appears and your tab and draft stay open.

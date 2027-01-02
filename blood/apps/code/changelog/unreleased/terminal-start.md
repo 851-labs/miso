@@ -1,1 +1,0 @@
-- Removed a half-second delay when starting the terminal for the first time.

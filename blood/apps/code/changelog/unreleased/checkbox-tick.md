@@ -1,1 +1,0 @@
-- The tick of a checkbox fades out with its box. It no longer shrinks to a dot that pops out at the end.
