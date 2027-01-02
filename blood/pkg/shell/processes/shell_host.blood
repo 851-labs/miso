@@ -76,8 +76,6 @@ fn ShellHost.push_request(h: ShellHost, move request: shell.Request) {
 
 /// A program that writes faster than the app reads has to wait from here on. The others go on.
 priv const MAX_UNREAD_BYTES: u64 = 4_000_000
-/// How much may be typed that a program hasn't read.
-const MAX_PENDING_INPUT_BYTES: u64 = 16_000_000
 /// How much one program may write before it is the next one's turn.
 priv const MAX_READ_BYTES: u64 = 256_000
 /// How long a program has to end after its terminal closed.
@@ -90,7 +88,7 @@ priv linear struct RunningProgram {
     pty: pty.Pty
     fd: i32
     /// Typed, and not read by the program yet.
-    pending_input: std.bytes.Bytes = std.bytes.Bytes.new()
+    pending_input: PendingInput = PendingInput {}
     /// What the poller watches it for.
     watched_interest: std.sys.Interest = std.sys.Interest.empty()
     /// The app closed it.
@@ -120,7 +118,7 @@ pub fn run_programs(
         }
         let i: u64 = 0
         while i < all.len() {
-            all[i].write_input()
+            host.write_input(mut all[i])
             let is_paused = paused_ids.contains(all[i].id)
             // Someone who closed it reads nothing any more, so it has to go on for it to end.
             if !is_paused || all[i].is_closed { host.read_output(mut all[i]) }
@@ -156,7 +154,8 @@ priv fn ShellHost.handle_request(
             .Ok(r) => all.push(move r)
             .Err(e) => h.post_event(id, .Failed("$e"))
         }
-        .Write { id, text } => if index_of(all, id) is .Some(i) && !all[i].queue_input(text) {
+        .Write { id, text } => if index_of(all, id) is .Some(i) && !all[i].is_closed
+            && !all[i].pending_input.append(text) {
             h.post_event(id, .InputDropped(text.len()))
         }
         // A program that ended a moment ago has no size, and one that runs keeps the last until the next.
@@ -216,26 +215,28 @@ priv fn until_zero(bytes: [u8]) -> str {
 priv fn RunningProgram.hang_up(mut r: RunningProgram) needs { std.sys.Clock, pty.PtySys } {
     if r.is_closed { return }
     r.is_closed = true
-    r.pending_input.clear()
+    r.pending_input = PendingInput {}
     r.kill_deadline_ns = .Some(std.sys.Clock.now() + EXIT_TIMEOUT_NS)
     // If it is gone already, `exit_status` finds out.
     r.pty.signal(.Hangup) ?? ()
 }
 
-/// False when there is no room. What is typed into a closed one is nobody's loss.
-priv fn RunningProgram.queue_input(mut r: RunningProgram, text: str) -> bool {
-    if r.is_closed { return true }
-    if r.pending_input.len() + text.len() > MAX_PENDING_INPUT_BYTES { return false }
-    r.pending_input.push_str(text)
-    true
-}
-priv fn RunningProgram.write_input(mut r: RunningProgram) needs { pty.PtySys, std.os.Libc } {
-    while !r.pending_input.is_empty() {
-        match try r.pty.write_some(r.pending_input.view_of()) {
-            .Ok(n) => r.pending_input.consume(n)
+priv fn ShellHost.write_input(
+    h: ShellHost, mut r: RunningProgram
+) needs { pty.PtySys, std.os.Libc, worker.Wake } {
+    let remaining = MAX_WRITE_BYTES
+    while remaining > 0 && !r.pending_input.is_empty() {
+        match try r.pty.write_some(r.pending_input.next(remaining)) {
+            .Ok(n) => {
+                if n == 0 { return }
+                r.pending_input.advance(n)
+                remaining -= n
+            }
             .Err(e) => {
-                // Nobody will read it.
-                if !(e.kind is .WouldBlock) { r.pending_input.clear() }
+                if e.kind is .WouldBlock { return }
+                let lost = r.pending_input.len()
+                r.pending_input = PendingInput {}
+                h.post_event(r.id, .InputDropped(lost))
                 return
             }
         }
