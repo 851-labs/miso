@@ -1,0 +1,1 @@
+- When a new chat begins, it no longer replaces what you typed in New Chat of another window meanwhile.

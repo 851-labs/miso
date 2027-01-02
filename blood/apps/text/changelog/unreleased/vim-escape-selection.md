@@ -1,0 +1,1 @@
+- With Vim, Escape lets go of a selection that the pointer made while you typed, also when it ends at the start of a line. Before, the next letter you typed could replace it.
