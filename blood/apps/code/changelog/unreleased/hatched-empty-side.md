@@ -1,0 +1,1 @@
+- Side by side, a diff now shows fine diagonal stripes where lines were only added or only removed.
