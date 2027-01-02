@@ -1,0 +1,1 @@
+- If a save fails after you close the last window, Miso Code keeps the changes in memory and retries.
