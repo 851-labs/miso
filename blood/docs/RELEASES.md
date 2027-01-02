@@ -2,6 +2,21 @@
 
 Miso Code and Miso Text come from [GitHub Releases](https://github.com/851-labs/miso/releases). Both look there for a new version, so publishing one is all it takes to bring it to everybody.
 
+## Check a release plan locally
+
+Run these from `blood` in a checkout with the release tags. They check both apps' version numbers and print the planned asset names. Snapshot numbering uses the commit count, so use the full history.
+
+```sh
+for app in code text; do
+    sh scripts/release/plan.sh "$app" stable --dry-run
+    sh scripts/release/plan.sh "$app" snapshot --dry-run
+done
+```
+
+These local checks leave the working tree alone. They allow an existing release tag and pending changelog entries. A snapshot dry run always reports that a build is needed. To inspect which files would trigger a snapshot, run `sh scripts/release/changed.sh code COMMIT` or the same command for Text. The license notices count because each app includes them.
+
+The **Release** workflow on GitHub still signs the app and submits it to Apple even with publishing off. Use the local commands above for a rehearsal without signing.
+
 ## Make one
 
 1. Raise the number in `apps/APP/VERSION`, and `VERSION` in the code, which `scripts/release/plan.sh` names.
