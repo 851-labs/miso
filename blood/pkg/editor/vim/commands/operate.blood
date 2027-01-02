@@ -1,0 +1,122 @@
+/// Combine the edits at many carets and apply an operator to the selected ranges.
+namespace editor.vim
+
+/// Puts what each caret does together. A caret whose edits run into those of the one before does nothing.
+fn State.combine(mut s: State, move parts: Vec<CaretEdits>, mut step: KeyResult) {
+    let out: Vec<Cursor> = []
+    let main: u64 = 0
+    let end: u64 = 0
+    let added: u64 = 0
+    let removed: u64 = 0
+    for i in 0..parts.len() {
+        let part = parts[i]
+        let free = part.edits.is_empty() || step.edits.is_empty() || part.edits[0].lo >= end
+        if !free {
+            if i == s.main { main = out.len().saturating_sub(1) }
+            continue
+        }
+        if i == s.main { main = out.len() }
+        out.push(Cursor {
+            offset: part.caret + added - removed, anchor: part.caret + added - removed, placement: part.placement
+        })
+        let moves = editor.PositionMap.of(part.edits)
+        for x in part.more {
+            let at = moves.map(part.edits, x) + added - removed
+            // What a block put in at the very place comes after its caret.
+            out.push(Cursor.new(at))
+        }
+        for e in part.edits {
+            added += e.with.len()
+            removed += e.hi - e.lo
+            end = e.hi
+            step.edits.push(e.clone())
+        }
+    }
+    s.cursors = move out
+    s.main = main
+}
+
+/// Does an operator to what each caret took.
+fn State.operate(
+    mut s: State, b: text.Buffer, ctx: EditorContext, mut m: Globals, op: Operator, all: Vec<Vec<OperatorRange>>
+    large: bool, mut step: KeyResult
+) {
+    let visual = s.mode.is_visual()
+    if visual {
+        s.repeat_selection = .Some(s.selection_size(b, ctx))
+        s.leave_visual(b)
+    }
+    if op != .Yank && ctx.is_read_only { return step.has_failed = true }
+    if op == .Surround { return s.surround(b, all, visual) }
+    let first = all[0]
+    let times = if visual { s.pending.n() } else { 1 }
+    if op == .Right {
+        let lines = all.fold(0) { sum, areas => sum + areas[areas.len() - 1].last(b) + 1 - areas[0].first(b) }
+        if is_too_much(lines * std.num.max(ctx.indent_unit.len(), ctx.tab_width), times) {
+            return step.has_failed = true
+        }
+    }
+    if op == .Delete || op == .Change || op == .Yank {
+        let shape: RegisterKind = if first[0].is_linewise {
+            .Lines
+        } else if first.len() > 1 || s.was_block(visual) {
+            .Block(widest(b, ctx, first))
+        } else {
+            .Characters
+        }
+        let r = Register { parts: [taken(b, areas) for areas in all], kind: shape }
+        let name = s.pending.register
+        let empty = r.parts.all({ x => x.is_empty() })
+        let is_gone = op != .Yank && b.len() == 0
+        // Nothing taken from an empty line leaves the registers as they are, but for a change of all of it.
+        if !is_gone && (!empty || op == .Yank || op == .Change && first[0].full) {
+            if (name == '+' || name == '*') { step.effects.push(.Copy(r.text())) }
+            if op == .Yank { m.yank(name, move r) } else { m.store_deleted(name, move r, large) }
+        }
+    }
+    let parts: Vec<CaretEdits> = []
+    for i in 0..all.len() {
+        let areas = all[i]
+        let a = areas[0]
+        parts.push(match op {
+            .Delete => delete(b, areas)
+            .Change => clear(b, areas, ctx.auto_indents)
+            .Yank | .None | .Surround => CaretEdits { caret: a.lo }
+            .Right | .Left if !a.is_linewise && s.was_block(visual) => shift_block(b, ctx, areas, times, op == .Right)
+            .Right | .Left => shift(b, ctx, a, times, op == .Right)
+            .Reindent => reindent(b, ctx, a)
+            .Upper | .Lower | .Toggle => change_case(b, areas, op, a.lo)
+            .Comment => comment(b, ctx, a, a.lo)
+        })
+    }
+    s.set_mark('[', first[0].lo)
+    s.set_mark(']', first[first.len() - 1].hi)
+    step.from = [areas[0].lo for areas in all]
+    // Vim empties the first of the lines last.
+    if op == .Change && first[0].is_linewise && first[0].last(b) > first[0].first(b) {
+        step.from = [
+            on_goal(b, ctx, areas[0].first(b) + 1, .Col(cell_of(b, areas[0].lo, ctx.tab_width).0)) for areas in all
+        ]
+    }
+    s.combine(move parts, mut step)
+    if op == .Change {
+        let blocks = first.len() > 1
+        s.begin_typing(.Insert, 1)
+        s.is_auto_indented = first[0].is_linewise
+        s.block = if blocks { .Some(.After) } else { .None }
+    }
+    s.finish_command(mut m, op != .Yank)
+}
+priv fn State.was_block(s: State, visual: bool) -> bool {
+    if visual { s.last_visual is .Some((.VisualBlock, _)) } else { s.pending.force == .Some(.VisualBlock) }
+}
+priv fn widest(b: text.Buffer, ctx: EditorContext, areas: Vec<OperatorRange>) -> u64 {
+    let most: u64 = 0
+    for a in areas {
+        let start = b.line_start(b.line_of(a.lo))
+        let words = b.line(b.line_of(a.lo))
+        let from = kit.cells.column_of(words, a.lo - start, ctx.tab_width)
+        most = std.num.max(most, kit.cells.column_of(words, a.hi - start, ctx.tab_width) - from)
+    }
+    most
+}

@@ -1,0 +1,143 @@
+/// Turn motions and text objects into caret positions or ranges for an operator.
+namespace editor.vim
+
+priv fn State.add_jump_of(mut s: State, b: text.Buffer, m: MotionResult) {
+    let here = s.cursors[s.main].offset
+    let to = if m.to_first_nonblank { first_nonblank(b, b.line_of(m.to)) } else { m.to }
+    if m.is_jump && m.is_ok && to != here { s.add_jump(b, here) }
+}
+
+/// Takes every caret along a motion, or gives what it goes over to the operator that waits.
+fn State.move_carets(
+    mut s: State, b: text.Buffer, ctx: EditorContext, mut m: Globals, mut step: KeyResult
+    move_of: (State, Cursor, MotionArgs) -> MotionResult
+) {
+    let (op, force) = (s.pending.operator, s.pending.force)
+    let ask = MotionArgs { count: s.pending.times(), operator: op, visual: s.mode.is_visual() }
+    // Control-O at the end of a line works from the last letter.
+    let from = [
+        if s.is_insert_normal { Cursor { offset: letter_before_end(b, c.offset), ..c } } else { c } for c in s.cursors
+    ]
+    let moves = [move_of(s, c, ask) for c in from]
+    if !moves.any({ x => x.is_ok }) { return step.has_failed = true }
+    if op != .None {
+        s.add_jump_of(b, moves[s.main])
+        let all: Vec<Vec<OperatorRange>> = []
+        let large = false
+        let kept: Vec<Cursor> = []
+        for i in 0..moves.len() {
+            if !moves[i].is_ok { continue }
+            if moves[i].is_large { large = true }
+            let to = if moves[i].to_first_nonblank { first_nonblank(b, b.line_of(moves[i].to)) } else { moves[i].to }
+            let here = s.cursors[i].offset
+            all.push(if force == .Some(.VisualBlock) && moves[i].kind == .Exclusive && to == here {
+                [OperatorRange { lo: here, hi: here }]
+            } else if force == .Some(.VisualBlock) {
+                block_areas(b, ctx, Cursor { offset: to, anchor: here, goal_column: moves[i].goal_column })
+            } else { [area_of(b, ctx, here, MotionResult { to, ..moves[i] }, op, force)] })
+            kept.push(s.cursors[i])
+        }
+        s.main = std.num.min(s.main, kept.len() - 1)
+        s.cursors = move kept
+        return s.operate(b, ctx, mut m, op, all, large, mut step)
+    }
+    s.add_jump_of(b, moves[s.main])
+    for i in 0..moves.len() {
+        let x = moves[i]
+        if !x.is_ok { continue }
+        let c = s.cursors[i]
+        if x.to == from[i].offset && x.to != c.offset { continue }
+        s.cursors[i] = Cursor {
+            offset: x.to, anchor: c.anchor, goal_column: x.goal_column, placement: if x.to_first_nonblank {
+                .FirstNonblank
+            } else { .Stay }
+        }
+        if x.range is .Some(a) { s.cursors[i] = Cursor { offset: a.hi, anchor: a.lo } }
+    }
+    s.clamp_carets(b)
+    for c in mut s.cursors { c.placement = .Stay }
+    if s.is_insert_normal {
+        for c in mut s.cursors { if c.goal_column == .Some(.End) { c.offset = b.line_end(b.line_of(c.offset)) } }
+    }
+    s.finish_command(mut m, false)
+}
+/// The last letter of its line for a place after it.
+fn letter_before_end(b: text.Buffer, at: u64) -> u64 {
+    let w = TextCursor.of(b, at)
+    if w.line_offset > 0 && w.is_end() { w.start + before(w.words, w.line_offset) } else { at }
+}
+
+fn State.press_object(
+    mut s: State, b: text.Buffer, ctx: EditorContext, mut m: Globals, c: u32, around: bool, mut step: KeyResult
+) {
+    let (op, force) = (s.pending.operator, s.pending.force)
+    let visual = s.mode.is_visual()
+    let found = [
+        object(b, x.offset, c, ObjectArgs { count: s.pending.n(), around, anchor: x.anchor, visual }) for x in s.cursors
+    ]
+    if !found.any({ x => x is .Some(_) }) { return step.has_failed = true }
+    if op != .None {
+        let all: Vec<Vec<OperatorRange>> = []
+        let kept: Vec<Cursor> = []
+        for i in 0..found.len() {
+            let .Some(a) = found[i] else { continue }
+            let shape: MotionResult = MotionResult { to: a.hi, range: .Some(a) }
+            // Brackets and tags are no motion over lines, so only words and sentences take whole lines.
+            let area = if a.is_linewise || force is .Some(_) {
+                area_of(b, ctx, a.lo, shape, op, force)
+            } else {
+                tidy(b, a, c, op)
+            }
+            all.push(if force == .Some(.VisualBlock) {
+                block_areas(b, ctx, Cursor { offset: last_before(b, a.hi), anchor: a.lo })
+            } else { [area] })
+            kept.push(s.cursors[i])
+        }
+        s.main = std.num.min(s.main, kept.len() - 1)
+        s.cursors = move kept
+        return s.operate(b, ctx, mut m, op, all, false, mut step)
+    }
+    let lines = false
+    let grew = false
+    for i in 0..found.len() {
+        let .Some(a) = found[i] else { continue }
+        let x = s.cursors[i]
+        if a.grew { grew = true }
+        let back = x.offset < x.anchor && (c == 'w' || c == 'W' || c == 's')
+        if a.is_linewise && a.grew {
+            let up = x.offset < x.anchor
+            s.cursors[i] = Cursor { offset: b.line_start(b.line_of(if up { a.lo } else { a.hi })), anchor: x.anchor }
+        } else if a.is_linewise {
+            lines = true
+            s.cursors[i] = if x.offset < x.anchor {
+                Cursor { offset: a.lo, anchor: a.hi }
+            } else {
+                Cursor { offset: a.hi, anchor: a.lo }
+            }
+        } else if back { s.cursors[i] = Cursor { offset: a.lo, anchor: x.anchor } } else {
+            if a.hi > a.lo { s.cursors[i] = Cursor { offset: last_before(b, a.hi), anchor: a.lo } }
+        }
+    }
+    if lines {
+        s.mode = .VisualLine
+    } else if !grew && (s.mode == .VisualLine || !(c == 'w' || c == 'W' || c == '"' || c == '\'' || c == '`')) {
+        s.mode = .Visual
+    }
+    s.clamp_carets(b)
+    s.finish_command(mut m, false)
+}
+/// An object that ends right after a line break ends before it, and from an indentation it is whole lines.
+priv fn tidy(b: text.Buffer, a: OperatorRange, c: u32, op: Operator) -> OperatorRange {
+    let first = b.line_of(a.lo)
+    let last = b.line_of(a.hi)
+    if last == first { return a }
+    let in_indent = a.lo - b.line_start(first) <= kit.cells.indent_bytes(b.line(first))
+    if a.hi == b.line_start(last) && !a.full {
+        if in_indent { return OperatorRange { lo: a.lo, hi: b.line_start(last - 1), is_linewise: true } }
+        return OperatorRange { lo: a.lo, hi: b.line_end(last - 1) }
+    }
+    if op == .Delete && in_indent && b.slice(a.hi, b.line_end(last)).trim().is_empty() {
+        return OperatorRange { lo: a.lo, hi: a.hi, is_linewise: true }
+    }
+    a
+}
