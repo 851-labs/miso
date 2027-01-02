@@ -2,7 +2,7 @@
 # ./b test with a path runs the tests that are in it. For code with tests in the same file Blood adds those of all
 # that calls it, which --callers keeps. This prints what leaves them out: `-k` with each namespace of the paths.
 set -eu
-# VS Code passes absolute paths, including spaces and glob characters in the workspace name.
+# Absolute paths can include spaces and glob characters in the workspace name.
 # Keep the file list in find's line format through the namespace scan.
 IFS='
 '
