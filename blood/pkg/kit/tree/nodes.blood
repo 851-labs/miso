@@ -7,7 +7,7 @@ pub struct Node {
     /// Stays the same while the node exists. For files that is their path.
     pub id: str
     pub name: str
-    pub is_folder: bool = false
+    priv kind: NodeKind = .File
     pub status: FileStatus = .None
     /// Something in this folder changed, also when the tree doesn't know it: it is gone, or nobody opened the folder.
     pub has_changes: bool = false
@@ -40,7 +40,23 @@ pub struct Node {
 /// Its symbol comes from its name. `status` and `symbol` can be set after it.
 pub fn Node.file(id: str, name: str) -> Node { Node { id: id.clone(), name: name.clone() } }
 /// A closed one. The tree asks for what is in it when it is opened, with `Out.Load`.
-pub fn Node.folder(id: str, name: str) -> Node { Node { id: id.clone(), name: name.clone(), is_folder: true } }
+pub fn Node.folder(id: str, name: str) -> Node {
+    Node { id: id.clone(), name: name.clone(), kind: .Folder { is_open: false, load: .NotLoaded } }
+}
+
+@derive(Copy, Eq) enum NodeKind { File, Folder { is_open: bool, load: LoadState } }
+/// A folder can close while it waits for its contents.
+@derive(Copy, Eq) enum LoadState { NotLoaded, Loading { at: u64 }, Loaded }
+
+pub fn Node.is_folder(n: Node) -> bool { n.kind is .Folder { .. } }
+fn Node.is_open(n: Node) -> bool { n.kind is .Folder { is_open: true, .. } }
+fn Node.needs_load(n: Node) -> bool { n.kind is .Folder { load: .NotLoaded, .. } }
+fn Node.set_open(mut n: Node, open: bool) {
+    if n.kind is .Folder { load, .. } { n.kind = .Folder { is_open: open, load } }
+}
+fn Node.set_load(mut n: Node, load: LoadState) {
+    if n.kind is .Folder { is_open, .. } { n.kind = .Folder { is_open, load } }
+}
 
 /// What an icon in the tree stands for.
 @derive(Copy, Eq, Show, std.Variants) pub enum Kind { File, Folder, OpenFolder }
@@ -72,26 +88,21 @@ fn FileStatus.is_change(m: FileStatus) -> bool {
     }
 }
 
-/// What a folder holds: nobody asked, the owner was asked, or it is here.
-@derive(Copy, Eq) enum LoadState { NotLoaded, Loading { at: u64 }, Loaded }
-
 struct NodeEntry {
     node: Node
     /// `ROOT` for the top level, and for a place that is free.
     parent: u64
     children: Vec<u64> = []
-    is_open: bool = false
-    load_state: LoadState = .NotLoaded
     /// Marked nodes below it.
     changed_count: u64 = 0
     /// Where it shows, or `HIDDEN`.
     row: u64 = HIDDEN
-    is_live: bool = true
-    /// Tells it from whatever had its place before.
-    generation: u64 = 0
+    /// The root has generation zero. A vacant place has none.
+    generation: Option<u64> = .None
 }
+fn NodeEntry.is_live(e: NodeEntry) -> bool { e.generation.is_some() }
 /// Whether a folder shows that something in it changed.
-fn NodeEntry.shows_changes(e: NodeEntry) -> bool { e.node.is_folder && (e.node.has_changes || e.changed_count > 0) }
+fn NodeEntry.shows_changes(e: NodeEntry) -> bool { e.node.is_folder() && (e.node.has_changes || e.changed_count > 0) }
 /// A node for a message, which can arrive after the node is gone and its place has another.
 @derive(Copy, Eq) struct NodeRef { node: u64, generation: u64 }
 const ROOT: u64 = 0
@@ -109,6 +120,9 @@ const NEW_NODE: u64 = HIDDEN
     end: u64
 }
 
+/// Where something new was laid out, even when the next layout will remove it.
+@derive(Copy) struct NewItemRow { row: u64, folder: u64 }
+
 struct NodeStore {
     /// The first is the root, which doesn't show.
     entries: Vec<NodeEntry>
@@ -122,21 +136,25 @@ struct NodeStore {
     compacts_folders: bool = false
     /// Nodes stay in the order in which the owner gives them.
     keeps_order: bool = false
-    /// The folder where a row waits for the name of something new.
-    new_item_folder: Option<u64> = .None
-    /// In the current layout, even when the next one will remove the field.
-    new_item_row: Option<u64> = .None
+    new_item_row: Option<NewItemRow> = .None
 }
 
 /// The store of an empty tree. With `compacts_folders`, folders that hold nothing but a folder share a row.
 pub fn NodeStore.new(joins: bool) -> NodeStore {
-    let root = NodeEntry { node: Node.folder("", ""), parent: ROOT, is_open: true }
+    let root = NodeEntry { node: Node.folder("", ""), parent: ROOT, generation: .Some(0) }
+    root.node.set_open(true)
     NodeStore { entries: [move root], compacts_folders: joins }
 }
 fn NodeStore.find(s: NodeStore, id: str) -> Option<u64> { s.index_by_id.get_cloned(id) }
-fn NodeStore.ref(s: NodeStore, node: u64) -> NodeRef { NodeRef { node, generation: s.entries[node].generation } }
+fn NodeStore.find_folder(s: NodeStore, id: str) -> Option<u64> {
+    let i = s.find(id)?
+    if s.entries[i].node.is_folder() { .Some(i) } else { .None }
+}
+fn NodeStore.ref(s: NodeStore, node: u64) -> NodeRef requires s.entries[node].is_live() {
+    NodeRef { node, generation: s.entries[node].generation ?? 0 }
+}
 fn NodeStore.at(s: NodeStore, r: NodeRef) -> Option<u64> {
-    if s.entries[r.node].is_live && s.entries[r.node].generation == r.generation { .Some(r.node) } else { .None }
+    if s.entries[r.node].generation == .Some(r.generation) { .Some(r.node) } else { .None }
 }
 /// Rows, choices and names were compared with what there was before, so old places can be used again.
 fn NodeStore.free_removed(mut s: NodeStore) { s.free.append_copy(std.mem.take(mut s.removed)) }
@@ -150,8 +168,9 @@ fn NodeStore.set_children(mut s: NodeStore, parent: u64, move nodes: Vec<Node>) 
     for n in move nodes {
         let was = s.find(n.id)
         if was is .Some(i) && !kept.contains(i) && s.entries[i].parent == parent
-            && s.entries[i].node.is_folder == n.is_folder {
+            && s.entries[i].node.is_folder() == n.is_folder() {
             s.set_status(i, n.status)
+            n.kind = s.entries[i].node.kind
             s.entries[i].node = move n
             let _ = kept.insert(i)
             children.push(i)
@@ -173,7 +192,7 @@ fn NodeStore.set_children(mut s: NodeStore, parent: u64, move nodes: Vec<Node>) 
     for i in old { if !kept.contains(i) { s.drop(i) } }
     s.sort(mut children)
     s.entries[parent].children = move children
-    s.entries[parent].load_state = .Loaded
+    s.entries[parent].node.set_load(.Loaded)
 }
 /// Puts one more node into a folder. One that is in the tree already stays where it is.
 fn NodeStore.insert(mut s: NodeStore, parent: u64, move n: Node) {
@@ -189,7 +208,7 @@ priv fn NodeStore.add(mut s: NodeStore, parent: u64, move n: Node) -> u64 {
     let mark = n.status
     n.status = .None
     s.next_generation += 1
-    let e = NodeEntry { node: move n, parent, generation: s.next_generation }
+    let e = NodeEntry { node: move n, parent, generation: .Some(s.next_generation) }
     let i = match s.free.try_pop() {
         .Some(i) => {
             s.entries[i] = move e
@@ -213,7 +232,7 @@ priv fn NodeStore.drop(mut s: NodeStore, node: u64) {
     while left.try_pop() is .Some(i) {
         left.append_copy(s.entries[i].children)
         let _ = s.index_by_id.remove(s.entries[i].node.id)
-        s.entries[i] = NodeEntry { node: Node.file("", ""), parent: ROOT, is_live: false }
+        s.entries[i] = NodeEntry { node: Node.file("", ""), parent: ROOT }
         s.removed.push(i)
     }
 }
@@ -303,7 +322,7 @@ priv fn NodeStore.sort(s: NodeStore, mut children: Vec<u64>) {
 fn sort_nodes(mut nodes: Vec<Node>) { nodes.sort_by({ a, b => compare_nodes(a, b) }) }
 /// Folders first, and names as people sort them.
 priv fn compare_nodes(a: Node, b: Node) -> std.Ordering {
-    if a.is_folder != b.is_folder { return if a.is_folder { .Less } else { .Greater } }
+    if a.is_folder() != b.is_folder() { return if a.is_folder() { .Less } else { .Greater } }
     compare_names(a.name, b.name)
 }
 /// `file2` before `file10`, and `Makefile` between `lib` and `node`.
@@ -340,7 +359,7 @@ priv fn digits(s: str, at: u64) -> (u64, u64) {
 }
 
 /// Works out the rows again. Call it after anything that opens, closes, comes or goes.
-fn NodeStore.update_rows(mut s: NodeStore) {
+fn NodeStore.update_rows(mut s: NodeStore, new_item_folder: Option<u64>) {
     for l in s.rows { if l.node != NEW_NODE { s.entries[l.node].row = HIDDEN } }
     let lines = std.mem.take(mut s.rows)
     lines.truncate(0)
@@ -350,9 +369,9 @@ fn NodeStore.update_rows(mut s: NodeStore) {
     while !way.is_empty() {
         let depth = way.len() - 1
         let (folder, next) = way[depth]
-        if next == 0 && s.new_item_folder == .Some(folder) {
+        if next == 0 && new_item_folder == .Some(folder) {
             let row = lines.len()
-            s.new_item_row = .Some(row)
+            s.new_item_row = .Some(NewItemRow { row, folder })
             lines.push(TreeRow { node: NEW_NODE, top: NEW_NODE, depth, end: row + 1 })
         }
         if next >= s.entries[folder].children.len() {
@@ -362,34 +381,34 @@ fn NodeStore.update_rows(mut s: NodeStore) {
         }
         way[depth] = (folder, next + 1)
         let top = s.entries[folder].children[next]
-        let node = s.end_of_chain(top)
+        let node = s.end_of_chain(top, new_item_folder)
         let row = lines.len()
         s.entries[node].row = row
         lines.push(TreeRow { node, top, depth, end: row + 1 })
-        if s.entries[node].is_open { way.push((node, 0)) }
+        if s.entries[node].node.is_open() { way.push((node, 0)) }
     }
     s.rows = move lines
 }
 /// The last of the folders that share a row with `top`.
-fn NodeStore.end_of_chain(s: NodeStore, top: u64) -> u64 {
+fn NodeStore.end_of_chain(s: NodeStore, top: u64, new_item_folder: Option<u64>) -> u64 {
     let i = top
     if !s.compacts_folders { return i }
     // The row for something new comes right below its folder, so that one ends the chain.
-    while s.new_item_folder != .Some(i) && s.entries[i].node.is_folder && s.entries[i].children.len() == 1
-        && s.entries[s.entries[i].children[0]].node.is_folder {
+    while new_item_folder != .Some(i) && s.entries[i].node.is_folder() && s.entries[i].children.len() == 1
+        && s.entries[s.entries[i].children[0]].node.is_folder() {
         i = s.entries[i].children[0]
     }
     i
 }
 /// The row where `node` shows. In a chain of folders that is the row of the chain.
 fn NodeStore.row_of(s: NodeStore, node: u64) -> Option<u64> {
-    if node == NEW_NODE { return s.new_item_row }
+    if node == NEW_NODE { return .Some(s.new_item_row?.row) }
     let i = node
     loop {
         if s.entries[i].row != HIDDEN { return .Some(s.entries[i].row) }
         if !s.compacts_folders || s.entries[i].children.len() != 1 || !s.entries[
             s.entries[i].children[0]
-        ].node.is_folder { return .None }
+        ].node.is_folder() { return .None }
         i = s.entries[i].children[0]
     }
 }
@@ -407,7 +426,8 @@ fn NodeStore.parent_row(s: NodeStore, row: u64) -> Option<u64> { s.visible_row_n
 /// The folder that a row is in.
 fn NodeStore.folder_of(s: NodeStore, row: u64) -> u64 {
     let top = s.rows[row].top
-    if top == NEW_NODE { s.new_item_folder ?? ROOT } else { s.entries[top].parent }
+    if top == NEW_NODE && s.new_item_row is .Some(item) { return item.folder }
+    s.entries[top].parent
 }
 /// The rows below a row, as `(first, end)`.
 @budget(max_heap_allocs: 0)
@@ -427,7 +447,7 @@ pub fn NodeStore.name(s: NodeStore, l: TreeRow) -> str {
 fn NodeStore.reveal(mut s: NodeStore, node: u64) {
     let i = s.entries[node].parent
     while i != ROOT {
-        s.entries[i].is_open = true
+        s.entries[i].node.set_open(true)
         i = s.entries[i].parent
     }
 }
@@ -435,8 +455,8 @@ fn NodeStore.reveal(mut s: NodeStore, node: u64) {
 fn NodeStore.open_all(mut s: NodeStore, node: u64, open: bool) {
     let left: Vec<u64> = [node]
     while left.try_pop() is .Some(i) {
-        if !s.entries[i].node.is_folder { continue }
-        if i != ROOT && (i == node || !open || s.entries[i].load_state is .Loaded) { s.entries[i].is_open = open }
+        let .Folder { load, .. } = s.entries[i].node.kind else { continue }
+        if i != ROOT && (i == node || !open || load is .Loaded) { s.entries[i].node.set_open(open) }
         left.append_copy(s.entries[i].children)
     }
 }

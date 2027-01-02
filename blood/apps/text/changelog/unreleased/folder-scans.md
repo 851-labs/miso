@@ -1,1 +1,1 @@
-- Files clears stale rows when a project folder disappears and ignores older folder scans after a refresh or rename.
+- Files clears stale rows when a project folder disappears. It ignores old scans after a refresh or rename and when a file replaces a folder.

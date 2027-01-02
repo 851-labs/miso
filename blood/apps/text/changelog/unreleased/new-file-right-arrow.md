@@ -1,0 +1,1 @@
+- In Files, Right Arrow skips a file or folder that’s still being created and selects the first item already in the folder.

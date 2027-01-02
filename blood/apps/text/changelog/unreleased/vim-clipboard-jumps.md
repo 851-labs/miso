@@ -1,0 +1,1 @@
+- In Vim mode, Control-O goes back as usual after you click elsewhere while a macro waits for the clipboard.

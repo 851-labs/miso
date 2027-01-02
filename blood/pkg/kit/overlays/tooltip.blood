@@ -24,25 +24,39 @@ pub enum TooltipMsg {
     Place { x: f32, y: f32 }
 }
 
+@derive(Copy)
+priv enum TooltipStage {
+    Waiting
+    Due
+    /// Where the pointer was when it was due.
+    Shown((f32, f32))
+    /// The layer still sends Place once if a press came between the delay and placement.
+    HiddenBeforePlacement
+    Hidden
+}
+priv fn TooltipStage.is_hidden(stage: TooltipStage) -> bool { stage is .Hidden | .HiddenBeforePlacement }
+
+priv struct TooltipTarget { id: ui.Id, area: ui.Id, text: str, stage: TooltipStage = .Waiting }
+
 /// The control under the pointer and whether its tooltip shows.
 pub struct TooltipState {
-    priv hovered_id: ui.Id = ui.Id.none()
-    priv area_id: ui.Id = ui.Id.none()
-    priv text: str = ""
+    priv target: Option<TooltipTarget> = .None
     priv generation: u64 = 0
-    priv is_due: bool = false
-    /// Where the pointer was when it was due.
-    priv pointer: Option<(f32, f32)> = .None
-    priv is_hidden: bool = false
 }
 /// One is enough for all tooltips of a window.
 pub fn TooltipState.new() -> TooltipState { TooltipState {} }
 /// The control under the pointer.
-pub fn TooltipState.hovered_id(s: TooltipState) -> ui.Id { s.hovered_id }
+pub fn TooltipState.hovered_id(s: TooltipState) -> ui.Id {
+    match s.target { .Some(t) => t.id, .None => ui.Id.none() }
+}
 /// The text of the tooltip while it shows, or nothing.
-pub fn TooltipState.visible_text(s: TooltipState) -> str { if s.is_due && !s.is_hidden { s.text.clone() } else { "" } }
-/// Its text once the pointer has rested long enough.
-pub fn TooltipState.pending_text(s: TooltipState) -> str { s.text.clone() }
+pub fn TooltipState.visible_text(s: TooltipState) -> str {
+    if s.target is .Some(t) && t.stage is .Due | .Shown(_) { t.text.clone() } else { "" }
+}
+/// The text of the control under the pointer, even while its tooltip is hidden.
+pub fn TooltipState.pending_text(s: TooltipState) -> str {
+    match s.target { .Some(t) => t.text.clone(), .None => "" }
+}
 
 /// What `NSToolTipManager` waits on macOS 27.
 priv const TOOLTIP_DELAY_MS: i64 = 1500
@@ -57,17 +71,36 @@ priv const TOOLTIP_LINE_HEIGHT: f32 = 14.0
 pub fn TooltipState.on<Msg>(
     mut s: TooltipState, move m: TooltipMsg, mut c: ui.Cmds<Msg>, send: (move TooltipMsg) -> Msg
 ) {
-    match move m {
+    let previous = std.mem.replace(mut s.target, .None)
+    s.target = match move m {
         .Enter { id, text, area } => {
             // Another text doesn't bring back the tooltip of a control that was pressed.
-            if s.hovered_id == id && s.is_hidden { s.text = move text; return }
-            s = TooltipState { hovered_id: id, area_id: area, text: move text, generation: s.generation + 1 }
-            c.after(std.time.millis(TOOLTIP_DELAY_MS), send(.DelayElapsed(s.generation)))
+            if previous is .Some(t) && t.id == id && t.stage.is_hidden() {
+                .Some(TooltipTarget { id, area: t.area, text: move text, stage: t.stage })
+            } else {
+                s.generation += 1
+                c.after(std.time.millis(TOOLTIP_DELAY_MS), send(.DelayElapsed(s.generation)))
+                .Some(TooltipTarget { id, area, text: move text })
+            }
         }
-        .Leave(id) => { if s.hovered_id == id { s = TooltipState { generation: s.generation + 1 } } }
-        .Hide(id) => { if s.hovered_id == id { s.is_hidden = true } }
-        .DelayElapsed(turn) => { if turn == s.generation && !s.is_hidden { s.is_due = true } }
-        .Place { x, y } => { if s.is_due && s.pointer is .None { s.pointer = .Some((x, y)) } }
+        .Leave(id) => {
+            if previous is .Some(t) && t.id == id { s.generation += 1; .None } else { move previous }
+        }
+        .Hide(id) => previous.map({ move t =>
+            if t.id == id && !t.stage.is_hidden() {
+                t.stage = if t.stage is .Due { .HiddenBeforePlacement } else { .Hidden }
+            }
+            move t
+        })
+        .DelayElapsed(turn) => previous.map({ move t =>
+            if turn == s.generation && t.stage is .Waiting { t.stage = .Due }
+            move t
+        })
+        .Place { x, y } => previous.map({ move t =>
+            if t.stage is .Due { t.stage = .Shown((x, y)) }
+            if t.stage is .HiddenBeforePlacement { t.stage = .Hidden }
+            move t
+        })
     }
 }
 
@@ -106,11 +139,16 @@ fn update_tooltip<Msg>(
     mut v: ui.View<Msg>, over: bool, id: ui.Id, s: TooltipState, text: str, send: (move TooltipMsg) -> Msg
     area: Option<ui.Id> = .None
 ) {
-    if over && (s.hovered_id != id || s.text != text) {
-        v.tell(send(.Enter { id, text: text.clone(), area: area ?? id }))
+    if !over {
+        if s.hovered_id() == id { v.tell(send(.Leave(id))) }
+        return
     }
-    if !over && s.hovered_id == id { v.tell(send(.Leave(id))) }
-    if !over || s.hovered_id != id || s.is_hidden { return }
+    let (enter, can_hide) = match s.target {
+        .Some(t) if t.id == id => (t.text != text, !t.stage.is_hidden())
+        .Some(_) | .None => (true, false)
+    }
+    if enter { v.tell(send(.Enter { id, text: text.clone(), area: area ?? id })) }
+    if !can_hide { return }
     // What is held may be a part of it.
     let under = v.hovered()
     if v.is_held(under) { v.tell(send(.Hide(id))) }
@@ -132,20 +170,20 @@ pub fn tooltip_layer<Msg>(mut v: ui.View<Msg>, s: TooltipState, p: Palette, send
     let holder = v.open_stack(
         "tips", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: false }) }
     )
-    let is_visible = s.is_due && !s.is_hidden && p.is_active
-    if is_visible && s.pointer is .Some(pointer) { draw_tooltip(mut v, s.text, pointer, p) }
+    if p.is_active && s.target is .Some(t) && t.stage is .Shown(pointer) { draw_tooltip(mut v, t.text, pointer, p) }
     v.decorative()
     v.end(move holder)
-    if s.is_due && s.pointer is .None {
+    let .Some(t) = s.target else { return }
+    if t.stage is .Due | .HiddenBeforePlacement {
         let (x, y) = v.pointer_now()
         v.tell(send(.Place { x, y }))
     }
-    let id = s.hovered_id
+    let (id, area) = (t.id, t.area)
     if id.is_none() { return }
     // A control that is gone can't say that the pointer left it.
-    if !v.hover_within(s.area_id) && !v.is_hovered(s.area_id.child(DISABLED_KEY)) { v.tell(send(.Leave(id))) }
+    if !v.hover_within(area) && !v.is_hovered(area.child(DISABLED_KEY)) { v.tell(send(.Leave(id))) }
     // As on the Mac, none stays when the person goes to another app.
-    if !p.is_active && !s.is_hidden { v.tell(send(.Hide(id))) }
+    if !p.is_active && !t.stage.is_hidden() { v.tell(send(.Hide(id))) }
 }
 
 priv fn draw_tooltip<Msg>(mut v: ui.View<Msg>, text: str, pointer: (f32, f32), p: Palette) {
