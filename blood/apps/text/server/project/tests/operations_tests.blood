@@ -1,4 +1,4 @@
-/// Every test has a folder of its own in the temporary directory, with a Trash in it.
+/// Each live test has a folder of its own in the temporary directory, with a Trash in it.
 namespace miso_text.server.project
 
 priv const ONE: core.RequestId = core.RequestId.new(1)
@@ -149,32 +149,118 @@ priv fn way(from: str, to: str) -> miso_text.protocol.project.Rename {
         put("$top/one/x", "kept")?
         let (watch, project) = (
             ProjectWatch.new(),
-            worker.new_test_state<OpenProject, miso_text.protocol.project.ServerMessage>(OpenProject {})
+            worker.new_test_state<ProjectState, miso_text.protocol.project.ServerMessage>(.Closed)
         )
         defer ProjectWatch.release(move watch)
-        defer { worker.release_state<OpenProject, miso_text.protocol.project.ServerMessage>(move project) }
+        defer { worker.release_state<ProjectState, miso_text.protocol.project.ServerMessage>(move project) }
         provide { fs.disk.FolderTrash("$top/trash") } {
-            handle_request(
-                miso_text.protocol.project.Request { request_id: .new(9), body: .Open("$top/one") }, watch, top, project
-            )
-            assert project.with({ p => p.state.open_root.clone() }) == .Some("$top/one")
-            assert project.with({ mut p => try p.state.trash(core.RequestId.new(1), "$top/one", "x") }) is .Ok(_)
-            handle_request(
-                miso_text.protocol.project.Request { request_id: .new(9), body: .Open("$top/one") }, watch, top, project
-            )
-            assert project.with({ p => p.state.open_root.clone() }) == .Some("$top/one")
-            assert project.with({ mut p => try p.state.restore("$top/one", core.RequestId.new(1)) }) is .Ok(_)
+            handle_request(asked(.Open("$top/one")), watch, top, project)
+            handle_request(asked(.Trash { root: "$top/one", path: "x" }), watch, top, project)
+            assert !std.sys.Fs.exists("$top/one/x")?
+            handle_request(asked(.Open("$top/one")), watch, top, project)
+            handle_request(asked(.Restore { root: "$top/one", trash_request_id: ONE }), watch, top, project)
             assert words("$top/one/x") == "kept"
             // Another folder knows nothing of it.
-            assert project.with({ mut p => try p.state.trash(core.RequestId.new(2), "$top/one", "x") }) is .Ok(_)
-            handle_request(
-                miso_text.protocol.project.Request { request_id: .new(9), body: .Open("$top/two") }, watch, top, project
-            )
-            assert project.with({ p => p.state.open_root.clone() }) == .Some("$top/two")
-            assert project.with { p => p.state.trashed.is_empty() }
+            handle_request(asked(.Trash { root: "$top/one", path: "x" }), watch, top, project)
+            assert project.with({ p => p.state.trashed_path(ONE) }) == "x"
+            handle_request(asked(.Open("$top/two")), watch, top, project)
+            assert project.with { p => p.state is .Open(o) && o.root == "$top/two" && o.trashed.is_empty() }
         }
     }
 }
+
+priv layer RefusedWatch: fs.disk.WatchCalls needs { fs.disk.WatchCalls } {
+    fn watch_open(watch: fs.disk.WatchHandle, _roots: [u8], _seconds: f64) -> bool {
+        fs.disk.WatchCalls.watch_close(watch)
+        false
+    }
+    ..
+}
+test "opening a file as a folder leaves the project alone, but losing the watch closes it" {
+    provide {
+        std.sys.MemFs, fs.disk.FakeDisk, fs.disk.FolderTrash("/app/trash"), PlayedDisk, NoImages, NoFinder
+        worker.Wake.Silent
+    } {
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.write_text("/p/x", "kept")?
+        std.sys.write_text("/p/y", "watched")?
+        let watch = ProjectWatch.new()
+        defer ProjectWatch.release(move watch)
+        let project = worker.new_test_state<ProjectState, miso_text.protocol.project.ServerMessage>(.Closed)
+        defer { worker.release_state<ProjectState, miso_text.protocol.project.ServerMessage>(move project) }
+        handle_request(asked(.Open("/p")), watch, "/app", project)
+        handle_request(asked(.List("")), watch, "/app", project)
+        handle_request(asked(.Read("y")), watch, "/app", project)
+        handle_request(asked(.Trash { root: "/p", path: "x" }), watch, "/app", project)
+        handle_request(asked(.Read("x")), watch, "/app", project)
+        handle_request(asked(.Open("/p/y")), watch, "/app", project)
+        assert project.with({ p => p.state.watched_paths() }) == ["/p/y", "/p"]
+        assert project.with({ p => p.state.trashed_path(ONE) }) == "x"
+
+        std.sys.Fs.make_dir_all("/p/.git")?
+        handle_request(asked(.Open("/p")), watch, "/app", project)
+        assert project.with({ p => p.state.watched_paths() }) == ["/p/.git", "/p/.git/refs/heads"]
+        assert project.with({ p => p.state.trashed_path(ONE) }) == "x"
+        provide { RefusedWatch } { handle_request(asked(.Open("/p")), watch, "/app", project) }
+        assert project.with { p => p.state is .Closed }
+        handle_request(asked(.Open("/p")), watch, "/app", project)
+        assert project.with({ p => p.state.trashed_path(ONE) }) == ""
+    }
+}
+
+test "after closing, reads have no project and changes for the old root are refused" {
+    provide {
+        std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.sys.MemFs, fs.disk.NoProcesses, worker.Wake.Silent
+        fs.disk.FakeDisk, fs.disk.NoCopyCalls, PlayedDisk, NoImages
+    } {
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.write_text("/p/x", "kept")?
+        std.sys.write_text("/p/y", "watched")?
+        let (near, worker_end) =
+            worker.open_ends<miso_text.protocol.project.Request, miso_text.protocol.project.ServerMessage>()
+        let requests: Vec<miso_text.protocol.project.RequestBody> = [
+            .Open("/p"), .List(""), .Read("y"), .Trash { root: "/p", path: "x" }, .Close, .Unwatch("y")
+            .Read("y"), .List(""), .IgnoredPaths(""), .Trash { root: "/p", path: "y" }
+            .Copy { root: "/p", from: "/p/y", folder: "" }, .Restore { root: "/p", trash_request_id: .new(4) }
+            .Reveal { root: "/p", path: "" }, .Reveal { root: "/p", path: "y" }
+            .OpenInDefaultApp { root: "/p", path: "y" }, .Open("/p"), .Restore { root: "/p", trash_request_id: .new(4) }
+        ]
+        for i in 0..requests.len() {
+            let request = miso_text.protocol.project.Request { request_id: .new(i + 1), body: requests[i].clone() }
+            near.send(move request, { late => late.failed_with(.Busy) })
+        }
+        let events = scope {
+            let work = fork {
+                provide {
+                    NoFinder, NoBranchPuller, miso_text.server.changes.NoGit, fs.disk.FolderTrash("/app/trash")
+                } {
+                    run_worker(worker_end, "/app", git.GitProgram { paths: [], env: [] })
+                }
+            }
+            defer std.tasks.Task.cancel(move work)
+            std.tasks.sleep(std.time.millis(100)) ?? ()
+            [h.event.clone() for h in near.take_events_if({ _ => true })]
+        }
+        worker.ClientEndState.release<
+            miso_text.protocol.project.Request, miso_text.protocol.project.ServerMessage
+        >(move near)
+        worker.close_worker_end<
+            miso_text.protocol.project.Request, miso_text.protocol.project.ServerMessage
+        >(move worker_end)
+        assert events[0] is .Opened(_) && events[1] is .Listed { .. } && events[2] is .Read { .. }
+        assert events[3] == .Trashed { path: "x" }
+        assert events[4..] == [
+            .Failed { path: "y", reason: .Missing }, .Failed { path: "", reason: .Missing }
+            .Failed { path: "", reason: .Missing }, .Failed { path: "y", reason: .Outside }
+            .Failed { path: "/p/y", reason: .Outside }, .Failed { path: "", reason: .Outside }
+            .RevealFailed { path: "", reason: .Missing }, .RevealFailed { path: "y", reason: .Outside }
+            .RevealFailed { path: "y", reason: .Outside, is_open: true }
+            .Opened(miso_text.protocol.project.Project { root: "/p", name: "p" })
+            .Failed { path: "", reason: .Missing }
+        ]
+    }
+}
+
 priv const TIMES: u64 = 120
 /// Another program makes files under the very names that we want, all the time. Whoever comes second is told so, and
 /// no text is ever lost.
