@@ -26,7 +26,6 @@ linear enum FollowResult {
 priv linear struct AgentConnection {
     agent: OpenAgent
     adapter: miso_code.server.harness.Adapter
-    transport: miso_code.server.harness.io.Transport
     title: str
     /// The name of the turn's message.
     message_uuid: str
@@ -66,22 +65,24 @@ fn follow_agent(
     for id in sent_steer_ids(agent.process, request.message_uuid) {
         adapter.mark_sent(id, message_id_seed(request.message_uuid, id))
     }
-    if turn.resumed_process is .Some(_) {
-        adapter.set_earlier_answers(miso_code.server.state.answers_of_turn(server, turn.run_id))
+    let (bytes_saved, has_caught_up): (u64, bool) = match turn.origin {
+        .Fresh => (0, true)
+        .Resume { process, .. } => {
+            adapter.set_earlier_answers(miso_code.server.state.answers_of_turn(server, turn.run_id))
+            (process.bytes_saved, false)
+        }
     }
     let c = AgentConnection {
         agent: move agent, adapter: move adapter
-        transport: miso_code.server.harness.io.process_policy(request.harness).transport
         title: request.title(), message_uuid: request.message_uuid.clone()
-        bytes_saved: if turn.resumed_process is .Some(resumed) { resumed.bytes_saved } else { 0 }
-        has_caught_up: turn.resumed_process is .None
+        bytes_saved, has_caught_up
         last_output_ms: worker.now_ms(), reply_images: miso_code.server.images.ReplyImages.new(request.folder)
     }
     c.agent.watch_subagents(server)
     c.adapter.watch_subagents(c.agent.subagents)
     let data = writer.with { p => p.data_folder() }
     // Otherwise the turn begins with the first event.
-    if !c.agent.input_failed && !c.agent.event_streams.is_empty() && !request.is_own_turn {
+    if !c.agent.input_failed && c.agent.events is .Open(_) && !request.is_own_turn {
         let w = c.adapter.open_session()
         let outputs = c.send_http_requests(w.http_requests)
         c.report_output(server, turn, data, move outputs)
@@ -153,7 +154,7 @@ priv fn AgentConnection.can_stay(
     if c.adapter.has_unconfirmed_messages() { return false }
     // The end of a turn that was stopped is no failure.
     let has_failed = c.progress is .Failed && miso_code.server.state.is_wanted(server, turn.run_id)
-    c.agent.has_background_tasks || c.agent.launch is .Some(_) && !c.agent.session.is_empty() && !has_failed
+    c.agent.has_background_tasks() || c.agent.launch is .Some(_) && !c.agent.session.is_empty() && !has_failed
 }
 
 // The steps of a round, in their order.
@@ -165,7 +166,8 @@ priv fn AgentConnection.check_stop(
 ) -> Option<StopCause> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
     let now = worker.now_ms()
     // One that was over for the earlier server is so for this one, and still writes down its session.
-    let may_stop = c.has_caught_up && !(c.interrupt is .Sent { .. }) && !(c.progress is .Closing { .. } && turn.is_over)
+    let may_stop = c.has_caught_up && !(c.interrupt is .Sent { .. })
+        && !(c.progress is .Closing { .. } && turn.is_over())
     if may_stop && !miso_code.server.state.is_wanted(server, turn.run_id) {
         if c.progress is .Closing { .. } { return .Some(.Forced) }
         let last = c.adapter.interrupt()
@@ -173,10 +175,10 @@ priv fn AgentConnection.check_stop(
         if last.reply.is_empty() && last.http_requests.is_empty() {
             return c.interrupt.wait_for_turn(now, is_shared)
         }
-        let is_confirmed = if c.agent.opencode_server is .Some(there) {
-            send_agent_requests(there, last.http_requests, mut c.adapter).failure is .None
+        let is_confirmed = if c.agent.events.current() is .Some(events) {
+            send_agent_requests(events.server, last.http_requests, mut c.adapter).failure is .None
         } else { false }
-        let is_busy = c.agent.has_background_tasks
+        let is_busy = c.agent.has_background_tasks()
             || is_shared && miso_code.server.state.has_other_chats(server, c.agent.name, turn.chat)
         if !c.agent.process.send("stop:${c.message_uuid}", last.reply) { return .Some(.Forced) }
         c.interrupt = TurnInterrupt.sent(now, turn.request.harness, is_busy, is_confirmed)
@@ -211,8 +213,8 @@ priv fn AgentConnection.send_waiting_messages(
         if !c.agent.process.send(key, output.reply) {
             outputs = [c.adapter.mark_declined(one.id)]
         }
-        if c.agent.opencode_server is .Some(there) {
-            let results = send_agent_requests(there, output.http_requests, mut c.adapter)
+        if c.agent.events.current() is .Some(events) {
+            let results = send_agent_requests(events.server, output.http_requests, mut c.adapter)
             // Without an answer it may have it all the same.
             if results.failure is .Some(.Refused(_)) { outputs = [c.adapter.mark_declined(one.id)] }
             if results.failure is .Some(.NoResponse) {
@@ -244,10 +246,9 @@ priv fn AgentConnection.handle_lines(
     let outputs: Vec<miso_code.server.harness.io.HarnessOutput> = []
     let lines = miso_code.server.harness.io.take_lines(mut c.agent.output)
     for i in 0..lines.len() {
-        let all = lines[i].0.clone()
-        if c.agent.event_streams.is_empty() { c.agent.bytes_read += lines[i].1 }
-        if c.transport is .Http && c.agent.opencode_server is .None {
-            let port = miso_code.server.harness.opencode.http.parse_server_port(all) ?? continue
+        let line = c.agent.output_line(lines[i]) ?? continue
+        if c.agent.events is .AwaitingPort(_) {
+            let port = miso_code.server.harness.opencode.http.parse_server_port(line) ?? continue
             if (try c.agent.open_event_stream(port)) is .Err(e) {
                 let failed = miso_code.server.harness.io.HarnessOutput { events: [.Failed(e.message(c.title))] }
                 c.progress.observe(failed)
@@ -256,16 +257,13 @@ priv fn AgentConnection.handle_lines(
             }
             continue
         }
-        let line = if c.agent.opencode_server is .None { all } else {
-            miso_code.server.harness.opencode.http.event_json(all) ?? continue
-        }
         let w = c.agent.read_line(mut c.adapter, line)
         c.agent.send_required("line:${c.agent.bytes_read}", w.reply)
         if c.agent.input_failed { break }
         let calls = w.http_requests.clone()
         // Also an end that an earlier server knew is one.
         c.progress.observe(w)
-        if c.agent.bytes_read > c.bytes_saved || c.transport is .Http { outputs.push(move w) }
+        if c.agent.bytes_read > c.bytes_saved || c.agent.transport() is .Http { outputs.push(move w) }
         outputs.append_move(c.send_http_requests(calls))
         // What comes after the end belongs to what the program does next.
         if c.progress is .Finished | .Failed {
@@ -280,8 +278,8 @@ priv fn AgentConnection.send_http_requests(
     mut c: AgentConnection, requests: Vec<miso_code.server.harness.io.HttpRequest>
 ) -> Vec<miso_code.server.harness.io.HarnessOutput> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
     if requests.is_empty() { return [] }
-    let .Some(there) = c.agent.opencode_server else { return [] }
-    let results = send_agent_requests(there, requests, mut c.adapter)
+    let .Some(events) = c.agent.events.current() else { return [] }
+    let results = send_agent_requests(events.server, requests, mut c.adapter)
     let outputs = move results.outputs
     match results.failure {
         .None => {}, .Some(.Refused(why)) => outputs.push(c.adapter.read_http_error(why))
@@ -308,7 +306,7 @@ priv fn AgentConnection.report_output(
     miso_code.server.images.save_tool_images(data, turn.chat, c.agent.folder, mut outputs)
     c.reply_images.save(data, turn.chat, mut outputs)
     miso_code.server.state.apply_output(
-        server, turn.run_id, outputs, if c.transport.can_resume() { c.agent.bytes_read } else { 0 }
+        server, turn.run_id, outputs, if c.agent.transport().can_resume() { c.agent.bytes_read } else { 0 }
     )
 }
 /// Once the turn has its end, lets the program end by itself. False if it has to be ended.
@@ -324,7 +322,7 @@ priv fn AgentConnection.exit_error(mut c: AgentConnection) -> str needs { std.sy
     if !(c.progress is .Running) { return "" }
     let start_error = c.agent.process.start_error()
     if !start_error.is_empty() { return "${c.title} can’t be started: $start_error" }
-    if c.agent.stream_state is .Lost { .. } && !c.agent.process.has_exited() {
+    if c.agent.events.current() is .Some(events) && events.state is .Lost { .. } && !c.agent.process.has_exited() {
         return miso_code.server.harness.opencode.http.EventsError.NoResponse.message(c.title)
     }
     early_exit_error(c.title, c.agent.process.stderr_text())

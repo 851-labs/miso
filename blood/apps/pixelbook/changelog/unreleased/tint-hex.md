@@ -1,0 +1,1 @@
+- In Color Pickers, Tint waits until you press Return or leave the hex field before checking the color.

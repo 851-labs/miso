@@ -10,16 +10,18 @@ namespace miso_text.protocol.project
     Broken(FileError)
     Link(LinkTarget)
 }
+priv struct OpenProject {
+    root: str
+    watched: Vec<str> = []
+    listed: Vec<str> = []
+}
 pub struct ProjectState {
     /// Every folder that can be opened, by its full path.
     pub roots: Vec<str> = []
     /// What is in the project, whichever is open.
     priv items: Vec<(str, ProjectItem)> = []
     priv recents: Vec<str> = []
-    priv project: Option<str> = .None
-    /// The files that were read and are still watched.
-    priv watched: Vec<str> = []
-    priv listed: Vec<str> = []
+    priv project: Option<OpenProject> = .None
     /// The next saves fail for this reason.
     pub save_error: Option<FileError> = .None
     /// The next `rename`, `move_into`, `copy`, `create_empty`, `trash` and `restore` fail for this one.
@@ -64,15 +66,48 @@ pub fn ProjectState.sample() -> ProjectState {
     w.set_recents(["/Projects/lamp", "/Projects/gone"])
     move w
 }
+fn ProjectState.open(mut w: ProjectState, root: str) -> core.RequestId {
+    if !w.roots.contains(root) { return w.respond(.Failed { path: root.clone(), reason: .Missing }) }
+    w.project = .Some(OpenProject { root: root.clone() })
+    w.recents.retain({ r => r != root })
+    let all: Vec<str> = [root.clone()]
+    for r in w.recents { if all.len() < MAX_RECENTS { all.push(r.clone()) } }
+    w.recents = move all
+    let name = fs.paths.file_name(root)
+    w.respond(.Opened(Project { root: root.clone(), name }))
+}
+fn ProjectState.close(mut w: ProjectState) { w.project = .None }
+fn ProjectState.is_open(w: ProjectState, root: str) -> bool { w.project is .Some(o) && o.root == root }
+priv fn ProjectState.update_watches(mut w: ProjectState, change: (mut OpenProject) -> ()) {
+    let .Some(o) = move std.mem.take(mut w.project) else { return }
+    change(mut o)
+    w.project = .Some(move o)
+}
+fn ProjectState.list(mut w: ProjectState, folder: str) -> core.RequestId {
+    let event = w.entries_of(folder)
+    if event is .Listed { .. } {
+        w.update_watches { mut o => if !o.listed.contains(folder) { o.listed.push(folder.clone()) } }
+    }
+    w.respond(move event)
+}
+priv fn ProjectState.has_listed(w: ProjectState, folder: str) -> bool {
+    w.project is .Some(o) && o.listed.contains(folder)
+}
+fn ProjectState.watch(mut w: ProjectState, path: str) {
+    w.update_watches { mut o => if !o.watched.contains(path) { o.watched.push(path.clone()) } }
+}
+fn ProjectState.unwatch(mut w: ProjectState, path: str) {
+    w.update_watches { mut o => o.watched.retain({ p => p != path }) }
+}
 /// Brings the branch up to the one that it follows.
 fn ProjectState.pull(mut w: ProjectState, root: str) -> Event {
     if w.pull_error is .Some(reason) { return .PullFailed(reason.clone()) }
     let .Some(branch) = w.branch.clone() else { return .PullFailed(.NoUpstream) }
-    let .Some(upstream) = move branch.upstream else { return .PullFailed(.NoUpstream) }
-    if w.project != .Some(root.clone()) { return .PullFailed(.NoUpstream) }
+    let .Tracking { upstream, push_branch } = move branch.tracking else { return .PullFailed(.NoUpstream) }
+    if !w.is_open(root) { return .PullFailed(.NoUpstream) }
     let commits = upstream.behind
     upstream.behind = 0
-    w.branch = .Some(Branch { upstream: .Some(move upstream), ..branch })
+    w.branch = .Some(Branch { tracking: .Tracking { upstream: move upstream, push_branch }, ..branch })
     .Pulled { commits }
 }
 /// As if the person had opened these before.
@@ -84,7 +119,9 @@ pub fn ProjectState.write(mut w: ProjectState, path: str, words: str) {
     w.push_change(path, is_new)
 }
 /// Whether the app would hear of a change in this file.
-pub fn ProjectState.is_watched(w: ProjectState, path: str) -> bool { w.watched.contains(path) }
+pub fn ProjectState.is_watched(w: ProjectState, path: str) -> bool {
+    w.project is .Some(o) && o.watched.contains(path)
+}
 /// The same with an image.
 pub fn ProjectState.paint(mut w: ProjectState, path: str, width: u32, height: u32) {
     let is_new = w.find(path) is .None
@@ -132,7 +169,7 @@ priv fn ProjectState.new_path_error(
     if !own.is_empty() && path.starts_with("$own/") { .Some(.Other) } else { w.operation_error }
 }
 fn ProjectState.path_error(w: ProjectState, root: str, path: str) -> Option<FileError> {
-    if w.project != .Some(root.clone()) || path.is_empty() { return .Some(.Outside) }
+    if !w.is_open(root) || path.is_empty() { return .Some(.Outside) }
     if w.root_error(path) is .Some(reason) { return .Some(reason) }
     if w.has(path) { .None } else { .Some(.Missing) }
 }
@@ -144,8 +181,10 @@ fn ProjectState.rename(mut w: ProjectState, root: str, by: Rename) -> core.Reque
     for (path, item) in w.remove_items(from) {
         w.put(path_after_rename(path, from, to) ?? path.clone(), item.clone())
     }
-    w.watched = [path_after_rename(path, from, to) ?? path.clone() for path in w.watched]
-    w.listed = [path_after_rename(path, from, to) ?? path.clone() for path in w.listed]
+    w.update_watches { mut o =>
+        o.watched = [path_after_rename(path, from, to) ?? path.clone() for path in o.watched]
+        o.listed = [path_after_rename(path, from, to) ?? path.clone() for path in o.listed]
+    }
     let request_id = w.respond(.Moved { from: from.clone(), to: to.clone() })
     w.push_folder_change([fs.paths.parent_folder(from), fs.paths.parent_folder(to)])
     request_id
@@ -156,7 +195,7 @@ fn ProjectState.make(
     let top = path.clone()
     while !w.has(fs.paths.parent_folder(top)) { top = fs.paths.parent_folder(top) }
     let reason: Option<FileError> =
-        if w.project != .Some(root.clone()) || path.is_empty() { .Some(.Outside) } else { w.new_path_error(top, "") }
+        if !w.is_open(root) || path.is_empty() { .Some(.Outside) } else { w.new_path_error(top, "") }
     if reason is .Some(reason) { return w.respond(.Failed { path: path.clone(), reason }) }
     w.put(path, match kind { .File => .Text(""), .Folder => .Folder })
     let request_id = w.respond(.Created { path: path.clone(), kind, top: top.clone() })
@@ -168,8 +207,10 @@ fn ProjectState.trash(mut w: ProjectState, root: str, path: str) -> core.Request
         if w.path_error(root, path) is .Some(reason) { .Some(reason) } else { w.operation_error }
     if reason is .Some(reason) { return w.respond(.Failed { path: path.clone(), reason }) }
     let items = w.remove_items(path)
-    w.watched.retain({ p => !is_in(p, path) })
-    w.listed.retain({ p => !is_in(p, path) })
+    w.update_watches { mut o =>
+        o.watched.retain({ p => !is_in(p, path) })
+        o.listed.retain({ p => !is_in(p, path) })
+    }
     let request_id = w.respond(.Trashed { path: path.clone() })
     w.trashed.push((request_id, path.clone(), items))
     w.push_folder_change([fs.paths.parent_folder(path)])
@@ -178,7 +219,7 @@ fn ProjectState.trash(mut w: ProjectState, root: str, path: str) -> core.Request
 fn ProjectState.restore(mut w: ProjectState, root: str, trashed: core.RequestId) -> core.RequestId {
     let found = w.trashed.find_index({ t => t.0 == trashed })
     let path = match found { .Some(i) => w.trashed[i].1.clone(), .None => "" }
-    let reason: Option<FileError> = if w.project != .Some(root.clone()) { .Some(.Outside) }
+    let reason: Option<FileError> = if !w.is_open(root) { .Some(.Outside) }
         else if found is .None { .Some(.Missing) } else { w.new_path_error(path, "") }
     if reason is .Some(reason) { return w.respond(.Failed { path, reason }) }
     let items = match found { .Some(i) => w.trashed[i].2.clone(), .None => [] }
@@ -191,7 +232,7 @@ fn ProjectState.restore(mut w: ProjectState, root: str, trashed: core.RequestId)
 fn ProjectState.push_folder_change(mut w: ProjectState, all: Vec<str>) {
     w.push_git_change()
     let folders: Vec<str> = []
-    for f in all { if w.listed.contains(f) && !folders.contains(f) { folders.push(f.clone()) } }
+    for f in all { if w.has_listed(f) && !folders.contains(f) { folders.push(f.clone()) } }
     if folders.is_empty() { return }
     w.messages.push(ServerMessage { event: .Changed { folders: move folders, files: [] } })
 }
@@ -214,8 +255,8 @@ priv fn ProjectState.push_change(mut w: ProjectState, path: str, moved: bool) {
     if w.project is .None { return }
     w.push_git_change()
     let around = fs.paths.parent_folder(path)
-    let folders: Vec<str> = if moved && w.listed.contains(around) { [around] } else { [] }
-    let files: Vec<str> = if w.watched.contains(path) { [path.clone()] } else { [] }
+    let folders: Vec<str> = if moved && w.has_listed(around) { [around] } else { [] }
+    let files: Vec<str> = if w.is_watched(path) { [path.clone()] } else { [] }
     if folders.is_empty() && files.is_empty() { return }
     let event: Event = .Changed { folders: move folders, files: move files }
     w.messages.push(ServerMessage { event: move event })
@@ -237,7 +278,7 @@ fn ProjectState.respond(mut w: ProjectState, move event: Event) -> core.RequestI
     w.messages.push(ServerMessage { request_id: .Some(request_id), event: move event })
     request_id
 }
-fn ProjectState.entries_of(w: ProjectState, folder: str) -> Event {
+priv fn ProjectState.entries_of(w: ProjectState, folder: str) -> Event {
     if w.root_error(folder) is .Some(reason) { return .Failed { path: folder.clone(), reason } }
     if !w.is_folder(folder) {
         let reason: FileError = if w.find(folder) is .None { .Missing } else { .WrongKind }
@@ -294,7 +335,7 @@ fn ProjectState.changed_files(w: ProjectState) -> Event {
     .ChangedFiles { files, has_more: false }
 }
 fn ProjectState.ignored_event(w: ProjectState, folder: str) -> Event {
-    if !w.listed.contains(folder) { return .Failed { path: folder.clone(), reason: .Missing } }
+    if !w.has_listed(folder) { return .Failed { path: folder.clone(), reason: .Missing } }
     let entries = match w.entries_of(folder) { .Listed { entries, .. } => entries, _ => [] }
     let paths = [join(folder, e.name) for e in entries]
     paths.retain({ path => w.ignores.any({ i => is_in(path, i) }) })

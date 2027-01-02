@@ -133,6 +133,44 @@ test "missing input alone never authorizes replay while the supervisor still has
         }
     }
 }
+test "only messages queued before the first finish drain, and closing keeps its deadline" {
+    let input = ChildInput {}
+    assert !input.finish_drain()
+    input.enqueue("first")
+    input.enqueue("second")
+    assert !input.has_expired(EXIT_TIMEOUT_MS)
+    let deadline_ms = 2 * EXIT_TIMEOUT_MS
+    input.finish(EXIT_TIMEOUT_MS)
+    input.finish(EXIT_TIMEOUT_MS + 1)
+    input.enqueue("late")
+    assert !input.has_expired(deadline_ms - 1) && input.has_expired(deadline_ms)
+    assert input.messages.pop_front() == .Some("first")
+    assert input.messages.pop_front() == .Some("second")
+    assert input.finish_drain()
+    input.finish(EXIT_TIMEOUT_MS + 3)
+    assert !input.finish_drain()
+    input.enqueue("later")
+    assert input.messages.is_empty()
+    assert !input.has_expired(deadline_ms - 1) && input.has_expired(deadline_ms)
+}
+@tag("live") test "a child that closes stdin first gets time to report why" {
+    provide { std.sys.Host } {
+        std.sys.Process.ignore_sigpipe()
+        let cmd = std.sys.command("/bin/sh")
+        cmd.args = ["-c", "exec 0<&-; echo ready; exec sleep 8"]
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        defer std.sys.IoChild.abort(move child)
+        let output = std.bytes.Bytes.new()
+        assert child.read_stdout_within(mut output, 3_000_000_000)? > 0
+        let input = ChildInput {}
+        input.enqueue("message")
+        input.flush(mut child, 10)
+        assert !input.finish_drain()
+        input.enqueue("late")
+        assert input.messages.is_empty()
+        assert !input.has_expired(10 + EXIT_TIMEOUT_MS - 1) && input.has_expired(10 + EXIT_TIMEOUT_MS)
+    }
+}
 @tag("live") test "a full input pipe cannot hide a request to kill the program" {
     provide { std.sys.Host, std.tasks.PoolTasks, TestLauncher } {
         let top = std.r#test.TempDir.with_prefix("miso-agent-process")?
@@ -260,13 +298,19 @@ test "a supervisor that an older server started understands what this one asks" 
 test "a supervisor whose server is gone for long starts one, and gives up after a few that don't come up" {
     let w = ServerWatch.new(0)
     assert !w.is_due(4_999) && w.is_due(5_000) && w.next_step(true, 600_000) == .Wait
+    assert !w.is_due(604_999) && w.is_due(605_000)
     // A newer server takes its place in time.
-    assert w.next_step(false, 610_000) == .Wait && w.next_step(true, 619_000) == .Wait
+    assert w.next_step(false, 610_000) == .Wait
+    assert !w.is_due(614_999) && w.is_due(615_000)
+    assert w.next_step(true, 619_000) == .Wait
     assert w.next_step(false, 630_000) == .Wait && w.next_step(false, 639_000) == .StartServer
+    assert !w.is_due(643_999) && w.is_due(644_000)
     // The next try comes only after the same time.
     assert w.next_step(false, 650_000) == .Wait
     for n in 1..MAX_SERVER_STARTS { assert w.next_step(false, 639_000 + n * SERVER_TIMEOUT_MS) == .StartServer }
-    assert w.next_step(false, 639_000 + MAX_SERVER_STARTS * SERVER_TIMEOUT_MS) == .GiveUp
+    let last = 639_000 + MAX_SERVER_STARTS * SERVER_TIMEOUT_MS
+    assert w.next_step(false, last) == .GiveUp
+    assert !w.is_due(last + 4_999) && w.is_due(last + 5_000)
 }
 test "servers that leave without the program count, and one that stays with it begins the count anew" {
     let w = ServerWatch.new(0)
@@ -301,6 +345,32 @@ test "a supervisor still starting owns its input even after the deadline" {
         defer std.sys.Fs.Lock.release(move lock)
         std.sys.Clock.sleep(std.time.millis(START_TIMEOUT_MS.to_i64()))
         assert !process.has_exited() && file_exists("/turn/in")
+    }
+}
+
+test "a seek survives a missing output file and later seeks move the open reader" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, TestLauncher } {
+        let process = start_in("/turn", ECHO)?
+        defer AgentProcess.close(move process)
+        let output = std.bytes.Bytes.new()
+        process.seek(2)
+        std.sys.Clock.sleep(std.time.millis(ALIVE_CHECK_MS.to_i64()))
+        assert process.read(mut output) == .Empty
+        std.sys.write_text("/turn/out", "abcd")?
+        assert process.read(mut output) == .Data && output.to_str()? == "cd"
+        assert process.read(mut output) == .Empty
+        output.clear()
+        process.seek(1)
+        assert process.read(mut output) == .Data && output.to_str()? == "bcd"
+        output.clear()
+        process.seek(6)
+        let file = std.sys.Fs.open("/turn/out", .Append)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.Fs.write_all(file, std.bytes.of_str("efgh"))?
+        std.sys.Clock.sleep(std.time.millis(ALIVE_CHECK_MS.to_i64()))
+        assert process.has_exited()
+        assert process.read(mut output) == .Data && output.to_str()? == "gh"
+        assert process.read(mut output) == .Ended
     }
 }
 

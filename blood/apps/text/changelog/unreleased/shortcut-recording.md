@@ -1,0 +1,1 @@
+- In Settings → Keyboard Shortcuts, adding a shortcut no longer replaces one that appeared while you were recording.

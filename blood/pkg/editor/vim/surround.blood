@@ -5,18 +5,35 @@ namespace editor.vim
 /// What stands around a text: from `lo` to `inner.0`, and from `inner.1` to `hi`. Both are empty where nothing does.
 @derive(Copy) struct Surrounding { lo: u64, inner: (u64, u64), hi: u64, lines: bool = false }
 
+struct SurroundTargets {
+    first: Surrounding
+    rest: Vec<Surrounding>
+    /// What comes around gets lines of its own, as after `yS`.
+    apart: bool = false
+    /// The rows of one block keep a single caret.
+    as_one: bool = false
+    /// The period needs the selection only once the surround is complete.
+    selection: Option<SelectionSize> = .None
+}
+
+/// A single range can be empty. A block skips lines that end before it.
+fn OperatorRange.is_surround_target(a: OperatorRange, rows: u64) -> bool { rows == 1 || a.hi > a.lo }
+
 /// An operator that waits for what to put around what it got.
-fn State.surround(mut s: State, b: text.Buffer, all: Vec<Vec<OperatorRange>>, visual: bool) {
-    s.pending.operator = .Surround
-    s.pending.as_one = all.len() == 1 && all[0].len() > 1
-    s.pending.surroundings = []
+fn State.surround(
+    mut s: State, b: text.Buffer, all: Vec<Vec<OperatorRange>>, selection: Option<SelectionSize>, apart: bool
+    mut step: KeyResult
+) {
+    let visual = selection is .Some(_)
+    let as_one = all.len() == 1 && all[0].len() > 1
+    let rest: Vec<Surrounding> = []
     for areas in all {
-        // A line that ends before the block has nothing.
         for a in areas {
-            if areas.len() == 1 || a.hi > a.lo { s.pending.surroundings.push(surrounding_of(b, a, visual)) }
+            if a.is_surround_target(areas.len()) { rest.push(surrounding_of(b, a, visual)) }
         }
     }
-    s.pending.next_key = .Around
+    let first = rest.remove(0) ?? return step.has_failed = true
+    s.pending.await_surround(.Around(SurroundTargets { first, rest: move rest, apart, as_one, selection }))
     if visual { s.cursors = [Cursor.new(areas[0].lo) for areas in all] }
 }
 priv fn surrounding_of(b: text.Buffer, a: OperatorRange, visual: bool) -> Surrounding {
@@ -31,7 +48,7 @@ priv fn surrounding_of(b: text.Buffer, a: OperatorRange, visual: bool) -> Surrou
     Surrounding { lo, inner: (lo, hi), hi, lines: a.is_linewise }
 }
 /// `yss`: the line without its indentation. `ySS` takes it as a whole.
-fn State.surround_line(mut s: State, b: text.Buffer, ctx: EditorContext) {
+fn State.surround_line(mut s: State, b: text.Buffer, ctx: EditorContext, apart: bool, mut step: KeyResult) {
     let n = s.pending.n()
     let all: Vec<Vec<OperatorRange>> = []
     for c in s.cursors {
@@ -41,9 +58,9 @@ fn State.surround_line(mut s: State, b: text.Buffer, ctx: EditorContext) {
         let whole = OperatorRange {
             lo: b.line_start(line), hi: fold_last(b, ctx, b.line_start(last)), is_linewise: true
         }
-        all.push([if s.pending.apart { whole } else { OperatorRange { lo, hi: b.line_end(last) } }])
+        all.push([if apart { whole } else { OperatorRange { lo, hi: b.line_end(last) } }])
     }
-    s.surround(b, all, false)
+    s.surround(b, all, .None, apart, mut step)
 }
 
 /// The key after `ds` and `cs`: what there is around the carets.
@@ -62,11 +79,13 @@ fn State.press_unwrap(
             kept.push(s.cursors[i])
         }
     }
-    if all.is_empty() { return step.has_failed = true }
+    let first = all.remove(0) ?? return step.has_failed = true
     s.cursors = move kept
-    s.main = std.num.min(main, all.len() - 1)
-    s.pending.surroundings = move all
-    if changes { s.pending.next_key = .Around } else { s.put_around(b, ctx, mut m, "", "", mut step) }
+    s.main = std.num.min(main, s.cursors.len() - 1)
+    let targets = SurroundTargets { first, rest: move all }
+    if changes { s.pending.action = .Around(move targets) } else {
+        s.put_around(b, ctx, mut m, targets, "", "", mut step)
+    }
 }
 priv fn surrounding_at(b: text.Buffer, at: u64, c: u32, count: u64) -> Option<Surrounding> {
     let ask = ObjectArgs { count, around: true, anchor: at, visual: false }
@@ -99,29 +118,35 @@ priv fn surrounding_at(b: text.Buffer, at: u64, c: u32, count: u64) -> Option<Su
 }
 priv fn is_letter(c: u32) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' }
 
-/// The key that says what to put around the text.
-fn State.press_around(mut s: State, b: text.Buffer, ctx: EditorContext, mut m: Globals, key: Key, mut step: KeyResult) {
-    if s.pending.tag is .Some(old) {
-        let tag = old.clone()
-        match key {
-            .Backspace | .Ctrl('h') => if !tag.is_empty() { tag = tag[0..before(tag, tag.len())].clone() }
-            .Char(c) if c != '>' => tag.push(std.text.from_scalar(c))
-            .Char(_) | .Enter => {
-                let name = tag.trim()[0..tag.trim().find(" ") ?? tag.trim().len()]
-                if name.is_empty() { return step.has_failed = true }
-                return s.put_around(b, ctx, mut m, "<${tag.trim()}>", "</$name>", mut step)
-            }
-            _ => return step.has_failed = true
+fn State.press_tag(
+    mut s: State, b: text.Buffer, ctx: EditorContext, mut m: Globals, key: Key, move targets: SurroundTargets
+    mut step: KeyResult
+) {
+    match key {
+        .Backspace | .Ctrl('h') => if !s.pending.tag.is_empty() {
+            let tag = s.pending.tag
+            s.pending.tag = tag[0..before(tag, tag.len())].clone()
         }
-        s.pending.tag = .Some(move tag)
-        s.pending.next_key = .Around
-        return
+        .Char(c) if c != '>' => s.pending.tag.push(std.text.from_scalar(c))
+        .Char(_) | .Enter => {
+            let tag = s.pending.tag.trim()
+            let name = tag[0..tag.find(" ") ?? tag.len()]
+            if name.is_empty() { return step.has_failed = true }
+            return s.put_around(b, ctx, mut m, targets, "<$tag>", "</$name>", mut step)
+        }
+        _ => return step.has_failed = true
     }
+    s.pending.action = .Tag(move targets)
+}
+/// The key that says what to put around the text.
+fn State.press_around(
+    mut s: State, b: text.Buffer, ctx: EditorContext, mut m: Globals, key: Key, move targets: SurroundTargets
+    mut step: KeyResult
+) {
     let .Char(c) = key else { return step.has_failed = true }
     let (open, close) = match c {
         't' | '<' => {
-            s.pending.tag = .Some("")
-            s.pending.next_key = .Around
+            s.pending.action = .Tag(move targets)
             return
         }
         '(' => ("( ", " )"), ')' | 'b' => ("(", ")")
@@ -133,14 +158,16 @@ fn State.press_around(mut s: State, b: text.Buffer, ctx: EditorContext, mut m: G
             (std.text.from_scalar(c), std.text.from_scalar(c))
         }
     }
-    s.put_around(b, ctx, mut m, open, close, mut step)
+    s.put_around(b, ctx, mut m, targets, open, close, mut step)
 }
 priv fn State.put_around(
-    mut s: State, b: text.Buffer, ctx: EditorContext, mut m: Globals, open: str, close: str, mut step: KeyResult
+    mut s: State, b: text.Buffer, ctx: EditorContext, mut m: Globals, targets: SurroundTargets, open: str, close: str
+    mut step: KeyResult
 ) {
     if ctx.is_read_only { return step.has_failed = true }
     let parts: Vec<CaretEdits> = []
-    for a in s.pending.surroundings {
+    for i in 0..targets.rest.len() + 1 {
+        let a = if i == 0 { targets.first } else { targets.rest[i - 1] }
         let (open, close) = (open.clone(), close.clone())
         let edits: Vec<text.Edit> = []
         if a.lines {
@@ -152,7 +179,7 @@ priv fn State.put_around(
             edits.push(text.Edit { lo: start, hi: start, with: "$indent${open.trim()}\n" })
             edits.append_cloned(inner.edits)
             edits.push(text.Edit { lo: a.hi, hi: a.hi, with: "\n$indent${close.trim()}" })
-        } else if s.pending.apart {
+        } else if targets.apart {
             let first = b.line_of(a.lo)
             let indent = b.slice(b.line_start(first), b.line_start(first) + kit.cells.indent_bytes(b.line(first)))
             edits.push(text.Edit { lo: a.lo, hi: a.inner.0, with: "${open.trim()}\n$indent${ctx.indent_unit}" })
@@ -168,11 +195,12 @@ priv fn State.put_around(
         }
         parts.push(CaretEdits { edits: move edits, caret: a.lo })
     }
-    if s.pending.as_one && !parts.is_empty() {
+    if targets.as_one {
         let edits: Vec<text.Edit> = []
         for p in parts { edits.append_cloned(p.edits) }
         parts = [CaretEdits { edits: move edits, caret: parts[0].caret }]
     }
     s.combine(move parts, mut step)
+    if targets.selection is .Some(_) { s.repeat_selection = targets.selection }
     s.finish_command(mut m, true)
 }

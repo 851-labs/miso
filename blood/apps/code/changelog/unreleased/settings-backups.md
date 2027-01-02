@@ -1,0 +1,1 @@
+- Saving settings no longer deletes backup files with similar names.
