@@ -88,3 +88,99 @@ test "made-up chats keep nothing" {
     d.advance_ms(6000)
     assert d.page.inner.drafts.take_changed_drafts(true).is_empty()
 }
+
+test "unconfirmed sends survive a restart without submitting again or changing what the person sees" {
+    let name = "search"
+    let s = State.new()
+    s.drafts.restore([])
+    s.drafts.switch_to(name)
+    let chat_id = miso_code.protocol.chats.ChatId.new(name)
+    for n in [1u64, 2] {
+        let m = miso_code.protocol.chats.Message {
+            text: "Send $n", files: [miso_code.protocol.chats.Attachment { path: "/w/a.pdf", name: "a.pdf" }]
+        }
+        s.sending.pending.add_sent(.new(n), chat_id, move m, .Some(name.clone()))
+        let cmds = ui.Cmds.new<chat.messages.drafts.Msg>()
+        s.drafts.on_current_sent(mut cmds)
+    }
+    s.drafts.set_text("Next")
+    let first = s.take_draft_writes()
+    assert first.len() == 1 && first[0].draft.text == "Send 1\n\nSend 2\n\nNext"
+    assert first[0].draft.files.len() == 1 && first[0].draft.files[0].path == "/w/a.pdf"
+    assert s.drafts.message().text == "Next" && s.drafts.files().is_empty()
+    assert s.take_draft_writes().is_empty()
+    // Delivery is uncertain, so restarting restores text for review and never queues a request.
+    let again = at_start([first[0].draft.clone()])
+    open(mut again, name)
+    assert again.page.inner.drafts.editor().text == first[0].draft.text
+    assert again.page.inner.sending.pending.take_all().is_empty()
+    s.sending.pending.on_saved(.new(2))
+    let second = s.take_draft_writes()
+    assert second.len() == 1 && second[0].draft.text == "Send 1\n\nNext"
+    assert second[0].replaces == .Some(first[0].draft.clone())
+    s.sending.pending.on_saved(.new(2))
+    assert s.take_draft_writes().is_empty()
+    s.sending.pending.on_saved(.new(1))
+    let last = s.take_draft_writes()
+    assert last.len() == 1 && last[0].draft == typed_position(name, "Next")
+    assert last[0].replaces == .Some(second[0].draft.clone())
+}
+
+test "a new chat keeps its message in New Chat until saved, even while another begins" {
+    let d = at_start([typed_position("", "Begin")])
+    d.page.inner.drafts.on_start_requested()
+    d.page.inner.sending.starting = .Some(ChatStart { request_id: .new(90), message: .{ text: "Begin" } })
+    d.send_msg(.ServerUpdates([.Started { request_id: .new(90), chat: .new("spacing") }]))
+    let first = d.page.inner.take_draft_writes()
+    assert first.len() == 1 && first[0].draft == typed_position("", "Begin")
+    press(mut d, .NewChat)
+    d.page.inner.drafts.set_text("Another")
+    d.page.inner.drafts.on_start_requested()
+    let both = d.page.inner.take_draft_writes()
+    assert both.len() == 1 && both[0].draft == typed_position("", "Begin\n\nAnother")
+    d.send_msg(.ServerUpdates([.MessageSaved(.new(90))]))
+    let left = d.page.inner.take_draft_writes()
+    assert left.len() == 1 && left[0].draft == typed_position("", "Another")
+}
+
+test "a queue edit keeps waiting after the original save, without backing up an acknowledged send" {
+    let s = State.new()
+    s.server_data.set_chats([.{ id: .new("search"), title: "Search", harness: .Claude, folder: "/w" }])
+    s.drafts.restore([])
+    s.drafts.switch_to("search")
+    let cmds = ui.Cmds.new<chat.messages.drafts.Msg>()
+    let msg = miso_code.protocol.chats.Message { text: "First" }
+    s.sending.pending.add_sent(.new(1), .new("search"), msg.clone(), .Some("search"))
+    s.sending.pending.on_queued(.new(1), 5)
+    s.sending.pending.on_edit_requested(.new(2), .new("search"), 5, msg)
+    s.drafts.on_current_sent(mut cmds)
+    assert s.take_draft_writes()[0].draft.text == "First"
+    s.sending.pending.on_saved(.new(1))
+    assert s.take_draft_writes()[0].draft.is_empty()
+    assert s.sending.pending.is_edit_requested(.new("search"), 5)
+    s.on_message_returned(.new(2), .new("search"), .{ text: "Latest" })
+    assert s.take_draft_writes()[0].draft == typed_position("search", "Latest")
+}
+
+test "a graceful server flush clears the backup, but a timeout keeps one copy" {
+    for accepted in [false, true] {
+        let s = State.new()
+        s.drafts.restore([])
+        s.drafts.switch_to("search")
+        let cmds = ui.Cmds.new<chat.messages.drafts.Msg>()
+        let msg = miso_code.protocol.chats.Message { text: "First" }
+        s.sending.pending.add_sent(.new(1), .new("search"), move msg, .Some("search"))
+        s.drafts.on_current_sent(mut cmds)
+        let first = s.take_draft_writes(true)
+        assert first.len() == 1 && first[0].draft.text == "First"
+        assert s.take_draft_writes(true).is_empty()
+        if accepted { s.sending.pending.on_saved(.new(1)) } else { s.return_unconfirmed_messages() }
+        let last = s.take_draft_writes(true)
+        if accepted {
+            assert last.len() == 1 && last[0].draft.is_empty()
+        } else {
+            // With no chat list, recovery puts the message in New Chat.
+            assert [w.draft.text.clone() for w in last if !w.draft.is_empty()] == ["First"]
+        }
+    }
+}
