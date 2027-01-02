@@ -118,6 +118,7 @@ priv fn State.paint_background(
     s: State, mut v: ui.View<Msg>, p: kit.Palette, panes: [Pane], down: f32, part: BackgroundPart
 ) {
     let picked = s.line_selection
+    if panes.len() > 1 { for pane in panes { s.paint_empty_side(mut v, p, pane, down, part) } }
     for r in s.visible_rows(down) {
         let (y, h) = (s.heights.top(r) - down, s.heights.height(r))
         if h <= 0.0 { continue }
@@ -136,11 +137,7 @@ priv fn State.paint_background(
             let whole = ui.Rect.new(pane.x, y, pane.w, h)
             let (strip, code) = whole.split_left(s.strip(pane), 0.0)
             let at = match part { .All => whole, .Code => code, .Strip => strip }
-            let .Some(line) = s.rows[r].line_on(pane.side) else {
-                // Nothing on this side belongs to the line on the other one.
-                let _ = v.paint_rect(ui.PaintRect { at, fill: p.quaternary_fill })
-                continue
-            }
+            let .Some(line) = s.rows[r].line_on(pane.side) else { continue }
             let file = s.rows[r].file.to_u64()
             if tint(s.files[file].file.lines[line].change, p) is .Some(ink) {
                 let _ = v.paint_rect(ui.PaintRect { at, fill: ink.scale_alpha(tint_opacity(p)) })
@@ -152,6 +149,36 @@ priv fn State.paint_background(
             }
         }
     }
+}
+/// Stripes at 45 degrees. A line is as high as four of them, so that those of neighboring rows meet.
+priv const HATCHING: ui.Stripes = ui.Stripes { period: LINE_HEIGHT / 2.0, height: 1.4, slant: 1.0 }
+/// Hatches the column beside lines that only the other side has. Rows that follow each other are one rect.
+priv fn State.paint_empty_side(
+    s: State, mut v: ui.View<Msg>, p: kit.Palette, pane: Pane, down: f32, part: BackgroundPart
+) {
+    let rows = s.visible_rows(down)
+    let r = rows.cur
+    while r < rows.end {
+        if !s.is_empty_on(r, pane.side) {
+            r += 1
+            continue
+        }
+        let from = r
+        // What is cut off at the top of a row that opens or closes would shift the stripes of those below.
+        while r < rows.end && s.is_empty_on(r, pane.side) && (r == from || s.cut_top(r) is .None) { r += 1 }
+        let top = s.heights.top(from) - down
+        let all = ui.Rect.new(pane.x, top, pane.w, s.heights.top(r) - down - top)
+        let (strip, code) = all.split_left(s.strip(pane), 0.0)
+        if part != .Code { let _ = v.paint_rect(ui.PaintRect { at: strip, fill: p.quaternary_fill }) }
+        if part == .Strip { continue }
+        let stripes = ui.Stripes { offset: s.cut_top(from) ?? 0.0, ..HATCHING }
+        let _ = v.paint_rect(ui.PaintRect { at: code, fill: p.primary_fill.scale_alpha(0.75), stripes })
+    }
+}
+/// A row of code whose line is only on the other side.
+@budget(max_heap_allocs: 0)
+priv fn State.is_empty_on(s: State, row: u64, side: Side) -> bool {
+    s.rows[row].kind is .Code { .. } && s.rows[row].line_on(side) is .None
 }
 /// The numbers and signs beside the code.
 priv fn State.paint_numbers(s: State, mut v: ui.View<Msg>, p: kit.Palette, seen: Vec<VisibleRow>) {
@@ -286,11 +313,10 @@ priv fn State.draw_rows(s: State, mut v: ui.View<Msg>, p: kit.Palette, down: f32
         let y = s.heights.top(i) - down
         match r.kind {
             .Header => if pinned is .Some((f, _)) && f == file { continue } else { s.draw_header(mut v, p, file, y) }
-            .Fold(k) => if s.cut_top(i) is .Some(_) {
-                clipped(mut v, "part-$i", s.frame.w, (y, y + s.heights.height(i))) { mut v, _ =>
-                    s.draw_fold(mut v, p, file, k.to_u64(), 0.0)
-                }
-            } else if s.heights.height(i) > 0.0 { s.draw_fold(mut v, p, file, k.to_u64(), y) }
+            .Fold(k) => {
+                let row = ui.Rect.new(0.0, y - (s.cut_top(i) ?? 0.0), s.frame.w, s.full_heights[i])
+                s.draw_fold(mut v, p, file, k.to_u64(), row, (y, y + s.heights.height(i)))
+            }
             .Note | .Gap(_) | .Code { .. } | .Slot(_) | .Space => {}
         }
     }
@@ -312,13 +338,8 @@ priv fn State.paint_words(s: State, mut v: ui.View<Msg>, p: kit.Palette, down: f
     for i in s.visible_rows(down) {
         let r = s.rows[i]
         let (y, h) = (s.heights.top(i) - down, s.heights.height(i))
-        if r.kind is .Gap(_) | .Fold(_) {
-            let at = ui.Rect.new(0.0, y, s.frame.w, h)
-            let _ = v.paint_rect(ui.PaintRect { at, fill: p.quaternary_fill })
-            if r.kind is .Fold(k) && s.is_fold_selected(r.file.to_u64(), k.to_u64()) {
-                let fill = if p.is_key && s.focused { p.text_selection } else { p.text_selection_inactive }
-                let _ = v.paint_rect(ui.PaintRect { at, fill })
-            }
+        if r.kind is .Gap(_) {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, s.frame.w, h), fill: p.quaternary_fill })
         }
         if h > 0.0 && s.cut_top(i) is .None { s.paint_row_words(mut v, p, i, y, h) }
     }
@@ -351,16 +372,38 @@ priv fn skipped(b: Gap) -> str {
     std.text.join(parts, "   ")
 }
 
+/// Draws a row with controls at `row`, of which only what is between `shown` is to be seen. It can start over the top.
+/// A box can't, and would stay there while what is painted behind it goes on. So `body` draws all of the row, its
+/// background too, in one box as tall as the row, which hangs from the lower edge of what shows.
+priv fn place_row<M>(mut v: ui.View<M>, key: str, row: ui.Rect, shown: (f32, f32), body: (mut ui.View<M>) -> ()) {
+    let top = std.num.max(shown.0, 0.0)
+    if shown.1 <= top { return }
+    let at = ui.Rect.new(row.x, top, row.w, shown.1 - top)
+    kit.place_styled(mut v, key, at, ui.Style { clip_children: true }) { mut v =>
+        v.col("hung", ui.Box { h: .Fixed(row.bottom() - top), justify: .End }) { mut v =>
+            v.stack("whole", ui.Box { h: .Fixed(row.h) }) { mut v => body(mut v) }
+        }
+    }
+}
+
 /// Unchanged lines that are folded, with buttons for some of them and for all.
-priv fn State.draw_fold(s: State, mut v: ui.View<Msg>, p: kit.Palette, file: u64, fold: u64, y: f32) {
+priv fn State.draw_fold(
+    s: State, mut v: ui.View<Msg>, p: kit.Palette, file: u64, fold: u64, row: ui.Rect, shown: (f32, f32)
+) {
     let f = s.files[file].folds[fold]
     let n = f.to - f.from
     let look = kit.IconButton {
         role: .Ghost, side: 20.0, symbol_size: 10.0, symbol_weight: ui.SYMBOL_SEMIBOLD, radius: 5.0, is_tab_stop: false
     }
-    let at = ui.Rect.new(kit.SPACE_S, y, s.frame.w - kit.SPACE_S * 2.0, FOLD_HEIGHT)
-    kit.place(mut v, "fold-$file-${f.from}-${f.to}", at) { mut v =>
-        v.row("row", ui.Box { h: .Fill, gap: kit.SPACE_XS, align: .Center }) { mut v =>
+    place_row(mut v, "fold-$file-${f.from}-${f.to}", row, shown) { mut v =>
+        let at = ui.Rect.new(0.0, 0.0, row.w, row.h)
+        let _ = v.paint_rect(ui.PaintRect { at, fill: p.quaternary_fill })
+        if s.is_fold_selected(file, fold) {
+            let fill = if p.is_key && s.focused { p.text_selection } else { p.text_selection_inactive }
+            let _ = v.paint_rect(ui.PaintRect { at, fill })
+        }
+        let pad = ui.Insets { left: kit.SPACE_S, right: kit.SPACE_S }
+        v.row("row", ui.Box { h: .Fill, pad, gap: kit.SPACE_XS, align: .Center }) { mut v =>
             // At the start of a file nothing is above, and at its end nothing below.
             if n > UNFOLD_LINES && f.from > 0 {
                 kit.icon_button(mut v, "above", "Show $UNFOLD_LINES more lines above", .ArrowDown, look, p, .Unfold {
@@ -384,13 +427,10 @@ pub const FILE_ACTION_SIDE: f32 = 22.0
 priv fn State.draw_header(s: State, mut v: ui.View<Msg>, p: kit.Palette, file: u64, y: f32) {
     let f: view FileView = s.files[file]
     let (added, removed) = f.counts
-    // `place` can't start over the top, where the next file pushes the header.
-    let hidden = std.num.max(0.0 - y, 0.0)
-    let at = ui.Rect.new(0.0, std.num.max(y, 0.0), s.frame.w, HEADER_HEIGHT - hidden)
-    kit.place_styled(mut v, "head-$file", at, ui.Style { clip_children: true }) { mut v =>
+    place_row(mut v, "head-$file", ui.Rect.new(0.0, y, s.frame.w, HEADER_HEIGHT), (y, y + HEADER_HEIGHT)) { mut v =>
         // It lies over the code that scrolls under it.
         v.cursor(.Default)
-        let full = ui.Rect.new(0.0, 0.0 - hidden, s.frame.w, HEADER_HEIGHT)
+        let full = ui.Rect.new(0.0, 0.0, s.frame.w, HEADER_HEIGHT)
         let _ = v.paint_rect(ui.PaintRect { at: full, fill: p.content_background })
         let _ = v.paint_rect(ui.PaintRect { at: full, fill: p.tertiary_fill })
         let font = p.font(.Body)
@@ -399,7 +439,7 @@ priv fn State.draw_header(s: State, mut v: ui.View<Msg>, p: kit.Palette, file: u
         let buttons = count.to_f32() * FILE_ACTION_SIDE
         let x = s.frame.w - SIDE_PADDING - if count > 0 { buttons + kit.SPACE_XS } else { 0.0 }
         let line = p.line_height(.Body)
-        let top = (HEADER_HEIGHT - line) / 2.0 - hidden
+        let top = (HEADER_HEIGHT - line) / 2.0
         for (n, change) in [(removed, Change.Removed), (added, Change.Added)] {
             if n == 0 { continue }
             let words = "${sign(change)}$n"
@@ -417,29 +457,26 @@ priv fn State.draw_header(s: State, mut v: ui.View<Msg>, p: kit.Palette, file: u
             at: ui.Rect.new(left, top, std.num.max(x - left, 0.0), line), color: p.label
             font: strong
         })
-        if hidden < HEADER_HEIGHT / 2.0 {
-            for i in 0..count {
-                let a: view Action = s.options.file_actions[i]
-                let at = ui.Rect.new(
-                    s.frame.w - SIDE_PADDING - buttons + i.to_f32() * FILE_ACTION_SIDE
-                    std.num.max((HEADER_HEIGHT - FILE_ACTION_SIDE) / 2.0 - hidden, 0.0), FILE_ACTION_SIDE
-                    FILE_ACTION_SIDE
-                )
-                kit.place(mut v, "file-action-$i", at) { mut v =>
-                    let look = kit.IconButton {
-                        role: .Ghost, side: FILE_ACTION_SIDE, symbol_size: 11.0, symbol_weight: ui.SYMBOL_SEMIBOLD
-                        radius: 5.0
-                    }
-                    kit.icon_button(mut v, "button", "${a.label}: $name", a.symbol, look, p, .RunFileAction {
-                        action: i, file
-                    })
+        for i in 0..count {
+            let a: view Action = s.options.file_actions[i]
+            let at = ui.Rect.new(
+                s.frame.w - SIDE_PADDING - buttons + i.to_f32() * FILE_ACTION_SIDE
+                (HEADER_HEIGHT - FILE_ACTION_SIDE) / 2.0, FILE_ACTION_SIDE, FILE_ACTION_SIDE
+            )
+            kit.place(mut v, "file-action-$i", at) { mut v =>
+                let look = kit.IconButton {
+                    role: .Ghost, side: FILE_ACTION_SIDE, symbol_size: 11.0, symbol_weight: ui.SYMBOL_SEMIBOLD
+                    radius: 5.0
                 }
+                kit.icon_button(mut v, "button", "${a.label}: $name", a.symbol, look, p, .RunFileAction {
+                    action: i, file
+                })
             }
-            let at = ui.Rect.new(10.0, std.num.max((HEADER_HEIGHT - 16.0) / 2.0 - hidden, 0.0), 16.0, 16.0)
-            kit.place(mut v, "fold", at) { mut v =>
-                let label = "$name, $added added, $removed removed"
-                kit.disclosure_triangle(mut v, "open", label, f.open, kit.ControlState {}, p, .Toggle(file))
-            }
+        }
+        let at = ui.Rect.new(10.0, (HEADER_HEIGHT - 16.0) / 2.0, 16.0, 16.0)
+        kit.place(mut v, "fold", at) { mut v =>
+            let label = "$name, $added added, $removed removed"
+            kit.disclosure_triangle(mut v, "open", label, f.open, kit.ControlState {}, p, .Toggle(file))
         }
     }
 }
