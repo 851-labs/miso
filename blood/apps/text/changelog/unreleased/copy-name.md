@@ -1,0 +1,1 @@
+- After Save a Copy, VoiceOver reads the name of the copy and no longer that of the original.
