@@ -116,10 +116,49 @@ pub fn supervise(folder: str, program: Program) needs {
     write_exit(folder, "")
 }
 @derive(Copy, Eq) priv enum ExitCause { Exited, Killed, Abandoned }
+
+/// A child can stop reading halfway through a prompt. Keep its place while we listen for shutdown.
+priv struct ChildInput {
+    messages: std.VecDeque<str> = std.VecDeque.new<str>()
+    offset: u64 = 0
+    closed: bool = false
+    deadline_ms: Option<u64> = .None
+}
+priv fn ChildInput.finish(mut input: ChildInput, now_ms: u64) {
+    if input.deadline_ms is .None { input.deadline_ms = .Some(now_ms + EXIT_TIMEOUT_MS) }
+}
+/// Drain in order without waiting for space. A program that closes its end gets time to report why.
+priv fn ChildInput.flush(mut input: ChildInput, mut child: std.sys.IoChild, now_ms: u64) needs { std.sys.Process } {
+    if input.closed { return }
+    while move input.messages.pop_front() is .Some(text) {
+        let bytes = std.bytes.of_str(text)
+        while input.offset < bytes.len() {
+            let written = child.write_some(bytes[input.offset..]) catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => {
+                    input.messages.push_front(move text)
+                    return
+                }
+                std.sys.IoError { .. } => {
+                    input.finish(now_ms)
+                    input.closed = true
+                    child.close_stdin()
+                    return
+                }
+            }
+            input.offset += written
+        }
+        input.offset = 0
+    }
+    if input.deadline_ms is .Some(_) {
+        input.closed = true
+        child.close_stdin()
+    }
+}
+
 /// Does what the server asks for until the program is gone, or has to go.
 priv fn follow_commands(folder: str, mut child: std.sys.IoChild, mut commands: LogReader) -> ExitCause
     needs { std.sys.Process, std.sys.Fs, std.sys.Clock, ServerControl } {
-    let exit_deadline_ms: Option<u64> = .None
+    let input = ChildInput {}
     let last = worker.now_ms()
     let check_input_ms = last + ALIVE_CHECK_MS
     let server = ServerWatch.new(last)
@@ -127,18 +166,15 @@ priv fn follow_commands(folder: str, mut child: std.sys.IoChild, mut commands: L
         for line in commands.take_lines() {
             last = worker.now_ms()
             // A line that a server wrote only half of is written again by the next one.
-            match std.json.decode<ProcessCommand>(line) ?? continue {
-                // One that ends at once closes its input, and says why itself.
-                .Send { text, .. } => { let _ = try child.write_all(std.bytes.of_str(text)) }
-                .CloseInput => if exit_deadline_ms is .None {
-                    child.close_stdin()
-                    exit_deadline_ms = .Some(last + EXIT_TIMEOUT_MS)
-                }
+            match move (std.json.decode<ProcessCommand>(line) ?? continue) {
+                .Send { text, .. } => if input.deadline_ms is .None { input.messages.push_back(move text) }
+                .CloseInput => input.finish(last)
                 .Kill => return .Killed
                 .Abandon => return .Abandoned
             }
         }
         let now = worker.now_ms()
+        input.flush(mut child, now)
         // The server removes the input when the disk cannot take another command, even Kill.
         if now >= check_input_ms {
             if !(std.sys.Fs.exists("$folder/in") ?? true) { return .Killed }
@@ -153,7 +189,7 @@ priv fn follow_commands(folder: str, mut child: std.sys.IoChild, mut commands: L
         }
         match try child.wait_within(poll_interval_ms(now - last) * 1_000_000) {
             .Ok(.Some(_)) => return .Exited
-            .Ok(.None) => if exit_deadline_ms is .Some(t) && now > t { return .Killed }
+            .Ok(.None) => if input.deadline_ms is .Some(t) && now >= t { return .Killed }
             .Err(_) => return .Killed
         }
     }
