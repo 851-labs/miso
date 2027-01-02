@@ -1,0 +1,1 @@
+- The … button in the file path stays pressed while its menu is open.

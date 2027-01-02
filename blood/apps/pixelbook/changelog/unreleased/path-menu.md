@@ -1,0 +1,1 @@
+- In Path and Status Bars, the … button in the path stays pressed while its menu is open.
