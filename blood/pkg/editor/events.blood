@@ -1,0 +1,126 @@
+/// Turn incoming events into editor messages using the geometry of the frame on screen.
+namespace editor
+
+/// The place nearest a point: the byte, and whether the caret stays at the end of a wrapped row. `x` counts from
+/// the left of what scrolls.
+priv fn hit(rows: Vec<VisibleRow>, x: f32, y: f32) -> (u64, bool) {
+    let i = row_at(rows, y)
+    let r = rows[i]
+    let at = r.run.caret_at(x)
+    (r.start + at, at == r.run.hi && at > r.run.lo && !r.last)
+}
+/// The byte of the letter under a point, for a double-click.
+fn under(rows: Vec<VisibleRow>, x: f32, y: f32) -> u64 {
+    let r = rows[row_at(rows, y)]
+    r.start + r.run.byte_at(x)
+}
+/// The line of the mark at a height. One between two lines can be hit from both.
+priv fn State.change_under(s: State, rows: Vec<VisibleRow>, y: f32) -> Option<u64> {
+    let r = rows[row_at(rows, y)]
+    if !(s.mark_of_row(r.line, r.first, r.last) is .None) { return .Some(r.line) }
+    let next = rows[row_at(rows, y + REMOVED_MARK_REACH)]
+    if s.mark_of_row(next.line, next.first, next.last) is .Removed { .Some(next.line) } else { .None }
+}
+priv const REMOVED_MARK_REACH: f32 = 6.0
+@budget(max_heap_allocs: 0)
+priv fn row_at(rows: Vec<VisibleRow>, y: f32) -> u64 {
+    let i: u64 = 0
+    while i + 1 < rows.len() && rows[i + 1].y <= y { i += 1 }
+    i
+}
+
+fn State.reply(
+    s: State, move e: ui.InputEvent, rows: Vec<VisibleRow>, sticky_lines: Vec<StickyLine>, across: f32
+    accessible: AccessibleText
+) -> ui.Reply<Msg> {
+    // A collapsed pane can still have the keyboard or an active drag to release.
+    if rows.is_empty() && e.kind is .Down { .. } | .Move { return .Pass }
+    let composing = s.composition is .Some(_)
+    let gutter = s.gutter()
+    let head = sticky_line_at(sticky_lines, e.y, s.line())
+    // Beside the text it is the first letter in sight, not one that went under the numbers.
+    let x = std.num.max(e.x - gutter, 0.0) + across
+    let beside = e.x < gutter
+    if ui.engine.asks_for_menu(e, false) && !(composing && e.kind is .Key { .. }) {
+        if e.kind is .Key { .. } || head is .Some(_) { return .Menu(.Menu { at: .None }) }
+        // A press outside the selections selects the word it is on, as the Mac's text views do.
+        let at = under(rows, x, e.y)
+        if s.cursors.any({ q => at >= q.caret.lo() && at < q.caret.hi() }) { return .Menu(.Menu { at: .None }) }
+        return .Menu(.Menu { at: .Some(s.word_at(at)) })
+    }
+    let wheel = kit.scroll.takes_wheel(s.scroll_y, s.scroll_x, e)
+    match move e.kind {
+        .Down { button, clicks } => {
+            if !(button is .Left) { return .Pass }
+            if head is .Some(k) {
+                let folds = s.fold_arrow_rect(k.y).contains(e.x, e.y) && s.folds_at(k.line)
+                return .Send(if folds { .FoldStickyLine(k.line) } else { .StickyLine(k.line) })
+            }
+            let r = rows[row_at(rows, e.y)]
+            if clicks == 1 && e.x < CHANGE_MARK_WIDTH && s.change_under(rows, e.y) is .Some(line) {
+                return .Send(.ShowChange(line))
+            }
+            if r.first && s.fold_arrow_rect(r.y).contains(e.x, e.y) && (s.is_folded(r.line) || s.folds_at(r.line)) {
+                return .Send(.Fold(r.line))
+            }
+            if !beside && r.last && s.is_folded(r.line) && s.dots(r, across).contains(e.x - gutter, e.y) {
+                return .Send(.Fold(r.line))
+            }
+            let plain = clicks == 1 && e.mods.cmd && !e.mods.shift && !e.mods.opt && !e.mods.ctrl
+            if plain && !beside && s.link_under(rows, x, e.y) is .Some(_) {
+                return .Send(.GoToDefinition(under(rows, x, e.y)))
+            }
+            let (at, up) = hit(rows, x, e.y)
+            // A press on a line's number selects the line.
+            let clicks = if beside { 3 } else { clicks }
+            if clicks == 2 { at = under(rows, x, e.y) }
+            .Send(.Down(Hit { at, is_at_row_end: up, x: e.x, y: e.y, clicks, mods: e.mods }))
+        }
+        .Move => {
+            if s.press is .None {
+                if beside != s.at_gutter { return .Send(.AtGutter(beside)) }
+                let leads = e.mods.cmd && head is .None && !beside
+                let over: Option<(u64, u64)> = if leads { s.link_under(rows, x, e.y) } else { .None }
+                let aim = LinkHover { is_command_down: e.mods.cmd, name: over }
+                return if aim == s.link_hover { .Pass } else { .Send(.LinkHover(aim)) }
+            }
+            // What went under bars isn't in sight. The text scrolls there by itself.
+            let (at, up) = hit(rows, x, std.num.max(e.y, 0.0))
+            .Send(.Drag { at, is_at_row_end: up, x: e.x, y: e.y })
+        }
+        .Up { .. } | .Cancel => if s.press is .None { .Pass } else { .Send(.Up) }
+        .Wheel { dx, dy, precise, phase, momentum } => if wheel {
+            .Send(.Wheel { dx, dy, precise, phase, momentum, at_ns: e.time_ns })
+        } else { .Pass }
+        .Key { key, .. } => {
+            // The input method has the keyboard until its text is finished.
+            if composing { return .Take }
+            if s.takes(key, e.mods) { .Send(.Key(key, e.mods)) } else { .Pass }
+        }
+        .Text { text } => .Send(.Text(move text))
+        .Paste { text } => if composing { .Take } else { .Send(.Paste(move text)) }
+        .Composing { text, caret, from } => .Send(.Compose { text: move text, from, to: caret })
+        .Select { lo, hi } => {
+            if composing { return .Take }
+            .Send(accessible.selection(s.buffer, lo, hi))
+        }
+        // The pointer didn't move, so the next frame looks where it is.
+        .Mods => if e.mods.cmd == s.link_hover.is_command_down { .Pass } else {
+            .Send(.LinkHover(LinkHover { is_command_down: e.mods.cmd }))
+        }
+        .Leave => if s.at_gutter { .Send(.AtGutter(false)) }
+            else if s.link_hover.is_off() { .Pass } else { .Send(.LinkHover(LinkHover {})) }
+        .Focus => .Send(.Focus)
+        .Blur => .Send(.Blur)
+        _ => .Pass
+    }
+}
+
+test "a collapsed pane has no row to press" {
+    let s = State.open("one", Options {})
+    let e = ui.InputEvent {
+        kind: .Down { button: .Left, clicks: 1 }, x: 0.0, y: 0.0
+        rect: ui.Rect.new(0.0, 0.0, 40.0, 1.0), mods: ui.Mods {}, time_ns: 0
+    }
+    assert s.reply(move e, [], [], 0.0, s.accessible_text([])) is .Pass
+}
