@@ -1,0 +1,1 @@
+- The row of unchanged lines in a diff moves as one when it scrolls out at the top. Its words and arrows no longer stay behind over the code.
