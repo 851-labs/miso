@@ -1,0 +1,1 @@
+- The changes of a file go on following it after the file is renamed.
