@@ -67,7 +67,7 @@ Use `./b test tools/common --callers --list` to see the selection without runnin
 
 A test that passed runs again only when something that it can reach has changed. “Tests that run again only after a change” in [STRUCTURE.md](STRUCTURE.md) says which tests can’t have that. Blood keeps the verdicts for the path of a checkout, so a new worktree has none. That is why tests run in test folders, see below. What does run in a worktree, such as live tests and builds of apps, is in Blood’s cache, `~/Library/Caches/miso-blood`: about 2 GB for each worktree, and at most 60 GB for all, then the oldest stores go. `BLOOD_CACHE_MAX_GB` sets another limit. Commands that start the compiler there delete the stores of worktrees that are gone.
 
-A random test that fails prints `MISO_REPLAY=` and a token. Before `./b test` and the file of the test, that takes the same few steps again: see “Random steps” in [STRUCTURE.md](STRUCTURE.md).
+A random test that fails prints `MISO_REPLAY=` and a token. Put that before `./b test` and the file of the test to repeat the same steps. Each replay runs in a private local copy of the current sources, including uncommitted changes. It leaves the worktree and other runs alone. Run `--update` separately to change snapshots in the worktree. See “Random steps” in [STRUCTURE.md](STRUCTURE.md).
 
 `./b sanitize` runs the tests of each folder with C in it under each sanitizer, one after the other. Of the engine it runs the test files that build small Mac programs, and checks those programs. Run it with the folder or the test file after a change to its C, and as a whole before a release. A failure leaves its whole output in `build`. Tests on virtual time can’t run this way, and it says how many.
 
@@ -98,7 +98,7 @@ A machine takes one run for every 5 cores and 12 GB of memory. The tests of ever
 
 With a path or a filter, `--all` runs once in the worktree. The selection can contain only ordinary tests, only live tests or both. An empty selection still fails. A bare `./b test --all` runs the ordinary groups in a test folder and the live groups in the worktree.
 
-Live tests, `--tag`, `--update`, `./b style --shrink`, `MISO_REPLAY` and unrecognized Blood options stay in the worktree. `MISO_IN_PLACE=1 ./b test pkg/fs/disk` keeps any run there.
+Live tests, `--tag`, `--update`, `./b style --shrink` and unrecognized Blood options stay in the worktree. `MISO_IN_PLACE=1 ./b test pkg/fs/disk` keeps ordinary tests there too. Replays always have their own copy.
 
 **On another Mac.** With this setting the test folders of another Mac are used, in `~/miso-tests` there. `ssh` has to reach it without a question, and it needs git, a network and nothing of Miso: it gets the snapshot and the program, and installs Blood by itself. The setting is only in your checkout, for all its worktrees.
 

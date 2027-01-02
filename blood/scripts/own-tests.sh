@@ -21,6 +21,15 @@ files=$(find $paths -name '*.blood' ! -name package.blood)
 if [ -z "$files" ]; then exit 0; fi
 # A test without a namespace has no name to go by, so then all run.
 if [ -n "$(grep -L '^namespace ' $files)" ]; then exit 0; fi
+# A single declaration before the first item needs no lexer. Later ones may be source examples in strings.
+if ! declarations=$(awk '
+    FNR == 1 { body = 0 }
+    /^[[:space:]]*($|\/\/)/ { next }
+    /^namespace / { if (body) exit 1; print }
+    { body = 1 }
+' $files); then
+    declarations=$(sh scripts/tool.sh test_all --namespaces $files)
+fi
 # One that lies in another is in it already.
-sed -n 's/^namespace \([^ ;{]*\).*/\1./p' $files | sort -u |
+printf '%s\n' "$declarations" | sed -n 's/^namespace \([^ ;{]*\).*/\1./p' | sort -u |
     awk 'last == "" || index($0, last) != 1 { print "-k"; print; last = $0 }'
