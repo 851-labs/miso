@@ -45,6 +45,17 @@ For one package, `./b tree pkg/editor --impact` lists all local callers. For ind
 
 A production path takes priority even if a test takes a shortcut. Try `./b tree pkg/editor --why kit.testing` for a path used only by the editor’s tests. An app that imports the editor does not inherit its test helpers. These commands trace manifest imports. Use `./b show` for callers of a particular function.
 
+For agent use, append `--json` to any of these queries. Start with one file.
+
+```sh
+./b tree pkg/settings/edit.blood --deps --json
+./b tree pkg/settings/edit.blood --users --json
+./b tree pkg/settings/edit.blood --impact --json
+./b tree pkg/editor --why kit.testing --json
+```
+
+Each package link includes its name and workspace-relative manifest path. A direct dependency with no local manifest has an empty path. For direct queries, each entry in `packages` has an `owner` and separate `production` and `tests` lists. Impact reports give the owner and the same two lists of callers, including `direct` and `first_import`. A shortest path has `source`, `target`, `tests_only` and an ordered `path`. An empty path means unreachable. Duplicate names fail with both manifest paths.
+
 Use `./b tree pkg/settings --effects Settings.set` to trace a function. It shows the declared services, the workspace layers that implement them and the `provide` sites for each layer. Each result includes a path and line number. To find functions and layers that need a service, use its name, as in `./b tree text --effects SettingsWriter`.
 
 To see the services a layer provides and the ones it needs itself, run `./b tree pkg/settings --effects NativeSettingsFiles`. You can also ask about a bundle with `./b tree text --effects WindowServices`.
