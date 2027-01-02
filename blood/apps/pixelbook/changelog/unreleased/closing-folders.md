@@ -1,0 +1,1 @@
+- In File Tree, arrows stay with the right folders when you reopen one folder while another is closing.
