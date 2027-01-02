@@ -1,0 +1,1 @@
+- A click on a Markdown or HTML file in a chat opens its preview. A link to a line still opens the source there.
