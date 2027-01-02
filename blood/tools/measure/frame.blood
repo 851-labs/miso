@@ -1,0 +1,165 @@
+/// A save, one poll and settle interval, the dev build, then the first scene showing the new sample text.
+/// The copy has no user project and starts no server. This exercises restart without bundling or signing.
+namespace tools.measure
+
+priv const SOURCE: str = "apps/text/simulation/files.blood"
+priv const TIMEOUT_NS: u64 = 30_000_000_000
+priv const POLL_MS: i64 = 10
+priv const PROGRAM: str = "miso_text"
+priv const DRAFT: str = "UnsavedFrameDraft"
+
+@derive(std.Json) priv struct FrameMark { marker: str, at_ns: u64 }
+@derive(std.Json) priv struct FrameRun { detect_ns: u64, build_ns: u64, restart_ns: u64, total_ns: u64 }
+@derive(std.Json) priv struct FrameReport {
+    machine: str, toolchain: str, architecture: str, runs: Vec<FrameRun>
+}
+
+priv fn with_marker(source: str, marker: str) -> str fails { MeasureError } {
+    let opening = "const SAMPLE_CODE: str = \"\"\"\n"
+    if source.count(opening) != 1 || source.contains(marker) {
+        fail MeasureError { reason: "Expected one unmarked sample in $SOURCE" }
+    }
+    source.replace(opening, "${opening}// $marker\n")
+}
+
+priv fn frame_run(line: str, marker: str, saved: u64, detected: u64, built: u64, now: u64) -> Option<FrameRun> {
+    let mark = std.json.decode<FrameMark>(line) ?? return .None
+    if mark.marker != marker || saved > detected || detected > built || built >= mark.at_ns || mark.at_ns > now {
+        return .None
+    }
+    .Some(FrameRun {
+        detect_ns: detected - saved, build_ns: built - detected
+        restart_ns: mark.at_ns - built, total_ns: mark.at_ns - saved
+    })
+}
+
+priv fn Copy.fixture_command(c: Copy, program: str, args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command("${c.code}/$program")
+    cmd.args = args.clone()
+    cmd.cwd = c.code.clone()
+    cmd.env = .Some([
+        "HOME=${c.code}/home", "MISO_PERSON_HOME=${c.code}/home", "TMPDIR=${c.code}", "SHELL=/bin/sh"
+        "MISO_BACKGROUND=1", "MISO_ROOT=${c.code}", "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LANG=en_US.UTF-8"
+    ])
+    cmd
+}
+
+priv fn Copy.drive(c: Copy, args: Vec<str>) -> str needs { std.sys.Process } fails { MeasureError } {
+    let cmd = c.fixture_command("drive", args)
+    cmd.args.append_cloned(["--name", "frame"])
+    let out = std.sys.Process.run_status(cmd) catch { e => fail MeasureError { reason: "$e" } }
+    if !(out.status is .Code(0)) { fail MeasureError { reason: out.stderr } }
+    out.stdout
+}
+
+/// The dev loop leaves the old app running until its replacement builds. Verify its unsaved document
+/// before and after a real compiler refusal, then restore a warm build before timing any save.
+priv fn Copy.verify_draft(c: Copy, source: str, build: Vec<str>)
+    needs { std.sys.Fs, std.sys.Process } fails { MeasureError, std.sys.IoError } {
+    let _ = c.drive(["wait"])?
+    let _ = c.drive(["do", "click 400 300", "key cmd+a", "type $DRAFT"])?
+    let tree: Vec<str> = ["tree", "--full"]
+    if !c.drive(tree)?.contains(DRAFT) { fail MeasureError { reason: "The fixture has no unsaved text" } }
+    std.sys.write_text("${c.code}/$SOURCE", "$source\nfn unfinished(\n")?
+    let .Err(e) = try c.blood(build) else { fail MeasureError { reason: "The broken build succeeded" } }
+    if !e.reason.contains(SOURCE) || !e.reason.contains("unclosed_delimiter") { fail e }
+    if !c.drive(tree)?.contains(DRAFT) { fail MeasureError { reason: "Lost the unsaved text" } }
+    std.sys.write_text("${c.code}/$SOURCE", source)?
+    let _ = c.blood(build)?
+}
+
+priv fn Copy.frames(c: Copy, runs: u64) -> Vec<FrameRun>
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { MeasureError, std.sys.IoError, std.Malformed } {
+    let path = "${c.code}/$SOURCE"
+    let source = std.sys.Fs.read_text(path)?
+    let initial = with_marker(source, "MisoFrame_0_")?
+    std.sys.Fs.make_dir_all("${c.code}/home")?
+    std.sys.write_text(path, initial)?
+    let build: Vec<str> = ["build", "miso_text.main", "--dev", "-o", PROGRAM.clone()]
+    let _ = c.blood(["build", "tools.drive.main", "--dev", "-o", "drive"])?
+    let _ = c.blood(build)?
+    let times: Vec<FrameRun> = []
+    let (saved, detected, built) = (0u64, 0u64, std.sys.Clock.now())
+    for i in 0..=runs {
+        let marker = "MisoFrame_${i}_"
+        let cmd = c.fixture_command(PROGRAM, [
+            "--headless", "--light", "--samples", "--listen", "frame", "--frame-mark", marker.clone()
+        ])
+        let log = "${c.code}/mark-$i.log"
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .File { path: log.clone() }, stderr: .MergeStdout
+            own_group: true, reset_sigpipe: true
+        })?
+        defer std.sys.IoChild.abort(move child)
+        let seen: Option<FrameRun> = .None
+        while seen is .None && std.sys.Clock.now() - built < TIMEOUT_NS {
+            for line in (tools.common.read_text(log) ?? "").lines() {
+                seen = frame_run(line, marker, saved, detected, built, std.sys.Clock.now())
+                if seen is .Some(_) { break }
+            }
+            if seen is .Some(_) || child.try_wait()? is .Some(_) { break }
+            std.sys.Clock.sleep(std.time.millis(POLL_MS))
+        }
+        let run = seen ?? fail MeasureError { reason: "No frame showed $marker" }
+        if i == 0 { c.verify_draft(initial, build)? } else { times.push(run) }
+        if i == runs { break }
+        let next = with_marker(source, "MisoFrame_${i + 1}_")?
+        let snapshot = tools.dev.take_snapshot(c.code, "text")
+        std.sys.write_text(path, next)?
+        saved = std.sys.Clock.now()
+        let programs = snapshot.programs_after_save("text", [PROGRAM.clone(), "miso_text.server"])
+        detected = std.sys.Clock.now()
+        if programs != [PROGRAM.clone()] { fail MeasureError { reason: "Expected a Text client edit" } }
+        let _ = c.blood(build)?
+        built = std.sys.Clock.now()
+    }
+    std.sys.write_text(path, source)?
+    times
+}
+
+fn measure_frames(o: Options, machine: str)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { MeasureError } {
+    // A named socket in the app's private data must fit in sun_path.
+    let folder = std.r#test.TempDir.new_in("/tmp", "miso-frame") catch { e => fail MeasureError { reason: "$e" } }
+    defer std.r#test.TempDir.close_quiet(move folder)
+    let copy = Copy.new(folder.path())?
+    let runs = copy.frames(o.runs) catch {
+        std.sys.IoError { kind, .. } => fail MeasureError { reason: "Text fixture: $kind" }
+        std.Malformed { .. } => fail MeasureError { reason: "$SOURCE is not text" }
+        MeasureError { reason } => fail MeasureError { reason }
+    }
+    if o.json {
+        print_line(std.json.encode(FrameReport {
+            machine: machine.clone(), toolchain: o.toolchain.clone(), architecture: o.architecture.clone(), runs
+        }))?
+        return
+    }
+    print_line(times_text("Save to detection", [r.detect_ns for r in runs]))?
+    print_line(times_text("Text dev build", [r.build_ns for r in runs]))?
+    print_line(times_text("Restart to changed frame", [r.restart_ns for r in runs]))?
+    print_line(times_text("Save to changed frame", [r.total_ns for r in runs]))?
+}
+
+test "a frame needs the exact new marker and a timestamp after its build" {
+    let line = r#"{"marker":"MisoFrame11","at_ns":80}"#
+    assert frame_run(line, "MisoFrame11", 10, 30, 70, 90) is .Some(r) && r.total_ns == 70 && r.restart_ns == 10
+    assert frame_run(line, "MisoFrame1", 10, 30, 70, 90) is .None
+    assert frame_run(line, "MisoFrame11", 10, 30, 80, 90) is .None
+    assert frame_run(line, "MisoFrame11", 10, 30, 70, 79) is .None
+    assert frame_run("{}", "MisoFrame11", 10, 30, 70, 90) is .None
+}
+
+test "frame timing accepts counts and JSON independently of compiler edits" {
+    assert options(["--frame", "1", "--json"]) is .Some(o) && o.mode == .Frame && o.runs == 1 && o.json
+    assert options(["--frame", "--case", "search"]) is .None
+    assert options(["--frame", "--save-baseline"]) is .None
+    assert options(["--frame", "--compare"]) is .None
+}
+
+test "a sample edit needs one unmarked document" {
+    let sample = "const SAMPLE_CODE: str = \"\"\"\n"
+    assert (try with_marker(sample, "MisoFrame0")) is .Ok(edited) && edited == "${sample}// MisoFrame0\n"
+    assert (try with_marker("", "MisoFrame0")) is .Err(_)
+    assert (try with_marker("$sample$sample", "MisoFrame0")) is .Err(_)
+    assert (try with_marker("${sample}// MisoFrame0\n", "MisoFrame0")) is .Err(_)
+}

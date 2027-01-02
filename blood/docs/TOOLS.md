@@ -367,6 +367,16 @@ Below each time are medians from Blood's `--self-profile-json` output. Peak RSS 
 
 Use the exact case and target names from `--list`. Omit `--target` for every command in the case. Each selection gets a separate baseline. `--json` writes a single report to standard output. The times and compiler profiles are in run order, so `times_ns[i]` belongs to `profiles[i]`. A missing counter differs from a measured zero. Comparisons require the same suite, target, edit, arguments, run count, architecture and Blood version. Only elapsed times enter the slowdown check. Source restoration and checks for changed binary output run outside the timer.
 
+### Measure a save through the changed frame
+
+```sh
+sh scripts/tool.sh measure --frame 3 --json
+```
+
+This runs the Text sample in a temporary copy with a private home, socket and compiler cache. The warm-up types into the editor and checks the draft before and after a deliberately broken build. Each timed run then saves a new marker in the source of the sample, waits one full development poll and settle interval, checks the selected programs, rebuilds the client and restarts the headless app. The app reports when the marker appears in the accessibility tree of a frame. Missing, stale and out-of-order marks fail the run.
+
+The report separates detection, compilation, restart and total elapsed time. Restart includes retiring the previous sample process and presenting the new scene. This fixture measures a client-only restart without bundling, signing or server startup. Keep its numbers separate from compiler profiles, display scanout and hot reload.
+
 ### Why a constant can cost a full pass
 
 Blood 0.0.30 [checks the compiled values that the previous plan used](https://github.com/anomalyco/blood/blob/v0.0.30/compiler/query/session/delta.blood#L235-L249). When one changes, the profile can say `full (bake_changed)`. The [close read count](https://github.com/anomalyco/blood/blob/v0.0.30/compiler/query/session/close.blood#L764-L766) can then grow even if only one function needs new machine code.
