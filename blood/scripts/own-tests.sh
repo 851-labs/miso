@@ -28,7 +28,7 @@ if ! declarations=$(awk '
     /^namespace / { if (body) exit 1; print }
     { body = 1 }
 ' $files); then
-    declarations=$(sh scripts/tool.sh test_all --namespaces $files)
+    declarations=$(sh scripts/tool.sh test_runner --namespaces $files)
 fi
 # One that lies in another is in it already.
 printf '%s\n' "$declarations" | sed -n 's/^namespace \([^ ;{]*\).*/\1./p' | sort -u |
