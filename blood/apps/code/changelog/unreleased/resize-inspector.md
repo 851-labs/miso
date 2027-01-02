@@ -1,0 +1,1 @@
+- Drag the left edge of the inspector to make it wider or narrower. A double-click brings its usual width back.

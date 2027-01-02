@@ -39,7 +39,7 @@ To check the current graph, run `./b tree pkg/markdown/parser --impact` from the
 | [apps/code/client/connection](../apps/code/client/connection/package.blood) | Keep | Handles IPC loss, retries and pending calls behind the chat and file services. |
 | [apps/code/client/connection/server_data](../apps/code/client/connection/server_data/package.blood) | Keep | Shares chat and harness data between views without importing the IPC adapter. |
 | [apps/code/client/feature_api](../apps/code/client/feature_api/package.blood) | Keep | Defines command, tab and settings contributions so features can be built independently of the window. |
-| [apps/code/client/info](../apps/code/client/info/package.blood) | Keep | Draws the facts of a chat beside it for the window and Pixelbook, and returns what to open, stop or compact. |
+| [apps/code/client/inspector](../apps/code/client/inspector/package.blood) | Keep | Draws the facts of a chat beside it for the window and Pixelbook, and returns what to open, stop or compact. |
 | [apps/code/client/side_panel/browser](../apps/code/client/side_panel/browser/package.blood) | Keep | Exposes browser tab actions through web_view while WebKit stays at the app boundary. |
 | [apps/code/client/side_panel/changes](../apps/code/client/side_panel/changes/package.blood) | Keep | Owns changes, diff previews and undo requests independently of file browsing. |
 | [apps/code/client/side_panel/tab_picker](../apps/code/client/side_panel/tab_picker/package.blood) | Keep | Searches filenames and emits tab selections without importing the editor or terminal. |

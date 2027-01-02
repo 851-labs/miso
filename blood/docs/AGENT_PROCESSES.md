@@ -210,7 +210,7 @@ Claude Code says what runs with `background_tasks_changed`. When some of it ends
 what came of it. In the chat that is a turn without a message of the person. It begins with a line such as "Background
 work finished". What the person sends meanwhile waits, as in any turn.
 
-What runs shows in the info panel. The button of each sends `stop_task`.
+What runs shows in the inspector. The button of each sends `stop_task`.
 
 If the server is replaced while only such work goes on, the next one finds the program by a note in the chat.
 
