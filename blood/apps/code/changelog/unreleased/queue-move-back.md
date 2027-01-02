@@ -1,1 +1,1 @@
-- If you drag a queued message and then drag it back right away, it now stays where you dropped it last.
+- If you drag a queued message and then drag it back right away, it now ends up where you dropped it last.
