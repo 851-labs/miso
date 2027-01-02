@@ -84,6 +84,106 @@ test "the supervisor starts only with a complete first command" {
     }
 }
 
+/// A complete command whose final newline could not be written.
+priv layer MissingNewline: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if !bytes.is_empty() && bytes[0] == '{' {
+            std.sys.Fs.write_all(fd, bytes[0..bytes.len() - 1])?
+            fail std.sys.io(.Denied, "agent input")
+        }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    ..
+}
+test "an interrupted append neither delivers the failed command nor swallows the next command" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, TestLauncher } {
+        let process = start_in("/turn", ECHO)?
+        defer AgentProcess.close(move process)
+        provide { MissingNewline } { assert !process.send("lost", "lost\n") }
+        assert process.send("next", "next\n")
+        let next = join("/turn")?
+        defer AgentProcess.close(move next)
+        assert !next.sent_keys().contains("lost") && next.sent_keys().contains("next")
+    }
+}
+test "missing input alone never authorizes replay while the supervisor still has the keeper lock" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/turn")?
+        let .Some(lock) = std.sys.Fs.try_lock_path("/turn/keeper")? else { fail std.NotFound {} }
+        defer std.sys.Fs.Lock.release(move lock)
+        std.sys.Clock.Test.set_step(std.time.millis(1))
+        assert reattach_error("/turn") == .Some(.NotFound)
+    }
+}
+@tag("live") test "a supervisor ends its program even when an append and its cleanup both fail" {
+    provide { std.sys.Host, std.tasks.PoolTasks, TestLauncher } {
+        let top = std.r#test.TempDir.with_prefix("miso-agent-process")?
+        defer std.r#test.TempDir.close_quiet(move top)
+        let folder = "${top.path()}/a"
+        scope {
+            let supervisor = fork { supervise_next() }
+            defer std.tasks.Task.cancel(move supervisor)
+            let process = start_in(folder, ECHO)?
+            defer AgentProcess.close(move process)
+            assert read_until(mut process, "first\n")? == "got first\n"
+            provide { InterruptedInput } { assert !process.send("lost", "lost\n") }
+            process.kill()
+            assert read_until(mut process)?.is_empty() && process.has_exited()
+            assert file_exists("$folder/in")
+        }
+    }
+}
+@tag("live") test "a full input pipe cannot hide a request to kill the program" {
+    provide { std.sys.Host, std.tasks.PoolTasks, TestLauncher } {
+        let top = std.r#test.TempDir.with_prefix("miso-agent-process")?
+        defer std.r#test.TempDir.close_quiet(move top)
+        let folder = "${top.path()}/blocked"
+        scope {
+            let supervisor = fork { supervise_next() }
+            defer std.tasks.Task.cancel(move supervisor)
+            let program = Program { path: "/bin/sh", args: ["-c", "read -r line; echo ready; exec sleep 8"] }
+            let process = start(folder, "first\n${"x".repeat(524_288)}", program)?
+            defer AgentProcess.close(move process)
+            assert read_until(mut process, "ready\n")? == "ready\n"
+            process.kill()
+            assert std.r#test.wait_until(std.time.millis(3_000), { => file_exists("$folder/end") })
+        }
+    }
+}
+@tag("live") test "a graceful close drains every byte of oversized commands in order" {
+    provide { std.sys.Host, std.tasks.PoolTasks, TestLauncher } {
+        let top = std.r#test.TempDir.with_prefix("miso-agent-process")?
+        defer std.r#test.TempDir.close_quiet(move top)
+        let folder = "${top.path()}/drain"
+        scope {
+            let supervisor = fork { supervise_next() }
+            defer std.tasks.Task.cancel(move supervisor)
+            let first = "begin\n${"aç".repeat(524_288)}\n"
+            let process = start(folder, first, Program { path: "/bin/cat" })?
+            defer AgentProcess.close(move process)
+            assert process.send("second", "end\n")
+            process.close_input()
+            assert read_until(mut process)? == "${first}end\n"
+        }
+    }
+}
+@tag("live") test "a supervisor ends its program when even Kill cannot be appended" {
+    provide { std.sys.Host, std.tasks.PoolTasks, TestLauncher } {
+        let top = std.r#test.TempDir.with_prefix("miso-agent-process")?
+        defer std.r#test.TempDir.close_quiet(move top)
+        let folder = "${top.path()}/a"
+        scope {
+            let supervisor = fork { supervise_next() }
+            defer std.tasks.Task.cancel(move supervisor)
+            let process = start_in(folder, ECHO)?
+            defer AgentProcess.close(move process)
+            assert read_until(mut process, "first\n")? == "got first\n"
+            provide { InterruptedInput } { process.kill() }
+            let _ = read_until(mut process)?
+            assert process.has_exited() && reattach_error(folder) == .Some(.NotFound)
+        }
+    }
+}
 @tag("live") test "the next server hears everything from the start, and says nothing twice" {
     provide { std.sys.Host, std.tasks.PoolTasks, TestLauncher } {
         let top = std.r#test.TempDir.with_prefix("miso-agent-process")?

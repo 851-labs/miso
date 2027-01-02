@@ -8,6 +8,8 @@ linear struct OpenAgent {
     /// What its process and the folder of that are called.
     name: str
     process: miso_code.server.agent_process.AgentProcess
+    /// The program can stay alive forever without a required prompt or protocol reply.
+    input_failed: bool = false
     harness: miso_code.protocol.chats.Harness
     chat: str
     folder: str
@@ -165,7 +167,7 @@ linear enum AgentState {
 }
 /// Why an open agent doesn’t wait any more.
 priv enum WaitEnd {
-    Detached, Exited, End { is_deleted: bool }, Run(miso_code.server.state.TurnJob)
+    Detached, Exited, InputFailed, End { is_deleted: bool }, Run(miso_code.server.state.TurnJob)
     /// The agent began by itself.
     OwnTurn(miso_code.server.state.TurnJob)
 }
@@ -206,12 +208,17 @@ fn follow_open_agent(
             run_turn(server, writer, turn, home)
         }
         .Exited => close_open_agent(server, writer, move agent, home)
+        .InputFailed => {
+            if !agent.is_shared() { kill_and_wait(mut agent.process) }
+            close_open_agent(server, writer, move agent, home)
+        }
         .End { is_deleted } => if agent.is_shared() {
             // What a deleted chat had is still known here.
             if is_deleted { agent.stop_all_tasks(server, agent.tasks.clone()) }
             let next = miso_code.server.state.close_agent(server, agent.key())
             if next is .Some(turn) { return run_turn_in(server, writer, turn, move agent, home) }
-            leave_shared_agent(server, move agent, false)
+            let is_broken = agent.input_failed
+            leave_shared_agent(server, move agent, is_broken)
         } else {
             end_agent(mut agent, is_deleted)
             close_open_agent(server, writer, move agent, home)
@@ -259,6 +266,7 @@ priv fn OpenAgent.wait_for_work(
         // Background output can keep arriving without a pause for the cancellable wait.
         if std.tasks.scope_cancelled() { return .Detached }
         agent.stop_tasks(server)
+        if agent.input_failed { return .InputFailed }
         agent.read_missed_events(adapter)
         match agent.read_output() {
             .Ended => return .Exited
@@ -289,6 +297,7 @@ priv fn OpenAgent.wait_for_work(
             if !w.background_result.is_empty() { reason = w.background_result.clone() }
             if !w.begins_turn {
                 agent.answer_between_turns(server, mut adapter, w)
+                if agent.input_failed { return .InputFailed }
                 continue
             }
             // All of it belongs to the turn. If the person was quicker, that is theirs.
@@ -305,8 +314,7 @@ priv fn OpenAgent.answer_between_turns(
     mut agent: OpenAgent, server: std.sync.Mutex<miso_code.server.state.ServerState>
     mut adapter: miso_code.server.harness.Adapter, w: miso_code.server.harness.io.HarnessOutput
 ) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, miso_code.server.state.Signals } {
-    // If it doesn't listen any more, it is about to end, and that is noticed. The same goes for its server.
-    let _ = agent.process.send("line:${agent.bytes_read}", w.reply)
+    agent.send_required("line:${agent.bytes_read}", w.reply)
     if w.http_requests.is_empty() { return }
     let .Some(there) = agent.opencode_server else { return }
     for output in send_agent_requests(there, w.http_requests, mut adapter).outputs {

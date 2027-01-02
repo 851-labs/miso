@@ -13,6 +13,10 @@ namespace miso_code.protocol.chats
     Deleted
     /// The chat still exists, but this update did not fit the stream.
     TooLarge { is_working: bool }
+    /// A large Full or From travels in consecutive pages. Offset counts entries in this transfer.
+    Page { offset: u64, entries: Vec<Entry> }
+    /// Publish the pages together, replacing everything from this position in the transcript.
+    FinishPages { from: u64, count: u64, phase: TurnPhase, queue: Queue }
 }
 
 /// What changed since the last update: nothing, only the last text, which had this many bytes, or all from an entry on.
@@ -33,6 +37,8 @@ fn Conversation.mark_last_text_growing(mut c: Conversation, len: u64) {
 pub fn ConversationUpdate.approximate_bytes(n: ConversationUpdate) -> u64 {
     match n {
         .Appended(more) => more.len(), .Deleted | .TooLarge { .. } => 0
+        .Page { entries, .. } => entries.fold(0, { sum, e => sum + e.approximate_bytes() })
+        .FinishPages { queue, .. } => queue.approximate_bytes()
         .Full { entries, queue, .. } | .From { entries, queue, .. } => {
             entries.fold(0, { sum, e => sum + e.approximate_bytes() }) + queue.approximate_bytes()
         }
@@ -78,47 +84,78 @@ pub fn Conversation.take_update(mut c: Conversation) -> Option<ConversationUpdat
     }
 }
 
+/// Consecutive entries from one ordered connection. Partial data never becomes visible in the window.
+pub struct IncomingHistory { priv entries: Vec<Entry> = [] }
+
+/// No page from a previous connection belongs to a new subscription.
+pub fn Conversation.discard_pages(mut c: Conversation) { c.incoming = IncomingHistory {} }
+
+priv fn Conversation.mark_missing(mut c: Conversation) {
+    if !c.needs_snapshot {
+        c.entries.push(Entry {
+            id: "size-limit", block: .Status("This conversation is too large to show in full.")
+        })
+    }
+    c.needs_snapshot = true
+}
+
+/// The queue and phase are complete even if part of the transcript is missing.
+priv fn Conversation.replace_entries(
+    mut c: Conversation, from: u64, move entries: Vec<Entry>, move phase: TurnPhase, move queue: Queue
+) {
+    if from == 0 {
+        c.needs_snapshot = false
+        c.entries = move entries
+    } else if !c.needs_snapshot {
+        if from > c.entries.len() { return }
+        c.entries.truncate(from)
+        c.entries.append_move(entries)
+    }
+    c.phase = move phase
+    c.queue = move queue
+    c.revision += 1
+}
+
 /// At the other end. Updates that don't fit what is there are left out: all of it comes again after a break.
 pub fn Conversation.apply_update(mut c: Conversation, move update: ConversationUpdate) {
-    match move update {
-        .Full { entries, phase, queue } => {
-            c.needs_snapshot = false
-            c.entries = move entries
-            c.phase = move phase
-            c.queue = move queue
+    if !c.incoming.entries.is_empty() && !(update is .Page { .. } | .FinishPages { .. }) {
+        c.discard_pages()
+        if update is .Appended(_) || update is .From { from, .. } && from > 0 {
+            c.mark_missing()
             c.revision += 1
         }
-        .From { from, entries, phase, queue } => {
-            if c.needs_snapshot && from > 0 {
-                // The queue and phase are complete even when the transcript is missing.
+    }
+    match move update {
+        .Page { offset, entries } => {
+            if offset == 0 || offset != c.incoming.entries.len() { c.discard_pages() }
+            if offset == c.incoming.entries.len() { c.incoming.entries.append_move(entries) }
+        }
+        .FinishPages { from, count, phase, queue } => {
+            let entries = std.mem.take(mut c.incoming.entries)
+            if entries.len() != count || count == 0 || from > c.entries.len() {
+                c.mark_missing()
                 c.phase = move phase
                 c.queue = move queue
                 c.revision += 1
                 return
             }
-            if from > c.entries.len() { return }
-            c.needs_snapshot = false
-            c.entries.truncate(from)
-            c.entries.append_move(entries)
-            c.phase = move phase
-            c.queue = move queue
-            c.revision += 1
+            c.replace_entries(from, move entries, move phase, move queue)
+        }
+        .Full { entries, phase, queue } => c.replace_entries(0, move entries, move phase, move queue)
+        .From { from, entries, phase, queue } => {
+            c.replace_entries(from, move entries, move phase, move queue)
         }
         .Appended(more) => {
             if c.needs_snapshot || c.entries.is_empty() { return }
             let last = c.entries.len() - 1
+            if !(c.entries[last].block is .Reply(_)) { return }
             if move std.mem.replace(mut c.entries[last].block, Block.Reply("")) is .Reply(text) {
                 text.push(more)
                 c.entries[last].block = .Reply(move text)
             }
         }
         .TooLarge { is_working } => {
-            if !c.needs_snapshot {
-                c.entries.push(Entry {
-                    id: "size-limit", block: .Status("This conversation is too large to show in full.")
-                })
-            }
-            c.needs_snapshot = true
+            c.mark_missing()
             c.phase = if is_working { .Working } else { .Idle }
             c.revision += 1
         }
@@ -182,4 +219,27 @@ test "a missing update preserves the chat until a complete transcript arrives" {
     c.apply_update(.TooLarge { is_working: false })
     c.apply_update(.Full { entries: [original.clone()], phase: .Idle, queue: Queue {} })
     assert c.entries == [original] && !c.needs_snapshot
+}
+
+test "a gap in a transfer never replaces the previous transcript or accepts a dependent delta" {
+    let keep = Entry { id: "old", block: .Reply("Earlier") }
+    let entry = Entry { id: "new", block: .Reply("Later") }
+    let c = Conversation { id: .new("a"), entries: [keep.clone()] }
+    c.apply_update(.Page { offset: 0, entries: [entry.clone()] })
+    c.apply_update(.Page { offset: 2, entries: [entry.clone()] })
+    c.apply_update(.FinishPages { from: 0, count: 3, phase: .Failed("Stopped"), queue: Queue { is_paused: true } })
+    c.apply_update(.Appended("Ignored"))
+    assert c.needs_snapshot && c.phase == .Failed("Stopped") && c.queue.is_paused
+    assert c.entries.len() == 2 && c.entries[0] == keep && c.entries[1].block is .Status(_)
+    c.apply_update(.Page { offset: 0, entries: [entry.clone()] })
+    c.apply_update(.FinishPages { from: 0, count: 1, phase: .Idle, queue: Queue {} })
+    assert !c.needs_snapshot && c.entries == [entry] && c.phase is .Idle
+}
+
+test "an interrupted transfer cannot append to the previous reply" {
+    let keep = Entry { id: "old", block: .Reply("Earlier") }
+    let c = Conversation { id: .new("a"), entries: [keep.clone()] }
+    c.apply_update(.Page { offset: 0, entries: [Entry { id: "new", block: .Reply("Later") }] })
+    c.apply_update(.Appended("Ignored"))
+    assert c.entries[0] == keep && c.incoming.entries.is_empty() && c.needs_snapshot
 }

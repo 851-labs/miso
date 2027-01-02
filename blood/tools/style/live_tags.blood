@@ -13,20 +13,22 @@ priv const LIVE_LAYERS: [str; 12] = [
     "std.sys.Unix.Live", "std.sys.Dns.Live", "std.sys.Poll.Live", "std.sys.Signals.Live", "std.sys.Random.Live"
     "std.sys.Threads.Live", "std.tasks.PoolTasks"
 ]
-/// The windows, letters and pasteboards of macOS. What else of ours is live also uses something above.
-priv const LIVE_ENGINE_SERVICES: [str; 3] = ["WindowHost", "ProbeHost", "PrivateBoard"]
+/// Native services of the UI engine. A test can provide them, a view can’t depend on them.
+priv const LIVE_ENGINE_SERVICES: [str; 6] = [
+    "WindowHost", "ProbeHost", "PrivateBoard", "MacUnsafeHost", "MacViewHost", "WaylandHost"
+]
 /// Reads the clock without a layer.
 priv const LIVE_FUNCTION: str = "std.perf.now_ns"
 
 /// A test, by the line where it begins, with its comment.
-@derive(Eq, Hash) struct TestPlace { file: str, line: u64 }
+@derive(Eq, Hash) priv struct TestPlace { file: str, line: u64 }
 
-@derive(std.Json) priv struct ItemUser { name: str, kind: str, file: str = "", line: u64 = 0 }
-@derive(std.Json) priv struct UsersOfItem { callers: Vec<ItemUser> }
+@derive(std.Json) struct ItemUser { name: str, kind: str, file: str = "", line: u64 = 0 }
+@derive(std.Json) struct UsersOfItem { target: str, callers: Vec<ItemUser> }
 @derive(std.Json) priv struct UsersOutput { items: Vec<UsersOfItem> }
 
 /// Who uses the items, as `how` asks for it.
-priv fn users(root: str, code_hash: str, names: Vec<str>, how: Vec<str>) -> Vec<ItemUser>
+priv fn users(root: str, code_hash: str, names: Vec<str>, how: Vec<str>) -> Vec<UsersOfItem>
     needs { std.sys.Fs, std.sys.Process } fails { StyleError } {
     let words: Vec<str> = ["show"]
     words.append_cloned(names)
@@ -39,29 +41,29 @@ priv fn users(root: str, code_hash: str, names: Vec<str>, how: Vec<str>) -> Vec<
     let answer = std.json.decode<UsersOutput>(ran.stdout) ?? fail StyleError {
         reason: "style: the compiler says in another way who uses what"
     }
-    let out: Vec<ItemUser> = []
-    for item in answer.items { out.append_cloned(item.callers) }
-    out
+    move answer.items
 }
 /// Who provides one of these layers, or a layer made of them.
-priv fn layer_users(root: str, code_hash: str, layers: Vec<str>) -> Vec<ItemUser>
+priv fn layer_users(root: str, code_hash: str, layers: Vec<str>) -> Vec<UsersOfItem>
     needs { std.sys.Fs, std.sys.Process } fails { StyleError } {
-    let found: Vec<ItemUser> = []
+    let found: Vec<UsersOfItem> = []
     let seen = Set.new<str>()
+    for name in layers { seen.insert(name.clone()) }
     let ahead = layers.clone()
     while !ahead.is_empty() {
-        for name in ahead { seen.insert(name.clone()) }
         let direct = users(root, code_hash, ahead, ["--callers", "--json"])?
-        ahead = [
-            u.name.clone() for u in direct if (u.kind == "layer" || u.kind == "bundle") && !seen.contains(u.name)
-        ]
+        ahead.clear()
+        for item in direct {
+            for u in item.callers {
+                if (u.kind is "layer" | "bundle") && seen.insert(u.name.clone()) { ahead.push(u.name.clone()) }
+            }
+        }
         found.append_move(move direct)
     }
     found
 }
-/// Each test that uses something live. Only a test and a `main` can provide a layer, or one made of others, so
-/// functions between them don't matter: they only name the service, and whoever calls them chooses its layer.
-fn Repo.live_tests(r: Repo, code_hash: str) -> Set<TestPlace>
+/// Keep the target with its users so the same compiler queries can check both tests and window boundaries.
+fn Repo.live_users(r: Repo, code_hash: str) -> Vec<UsersOfItem>
     needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { StyleError } {
     let ahead = [item.clone() for item in LIVE_LAYERS]
     for name in LIVE_ENGINE_SERVICES {
@@ -72,9 +74,20 @@ fn Repo.live_tests(r: Repo, code_hash: str) -> Set<TestPlace>
         layer_users(r.root, code_hash, ahead)?
     }
     found.append_move(clock_readers)
-    let out = Set.new<TestPlace>()
-    for u in found { if u.kind == "test" { out.insert(TestPlace { file: u.file.clone(), line: u.line }) } }
-    out
+    move found
+}
+/// The app supplies native services to the window loop. A client composition can route a request to that
+/// loop, but importing the host would make every caller of the composition depend on a real window.
+fn Findings.check_window_hosts(mut f: Findings, r: Repo, item: UsersOfItem) {
+    if !LIVE_ENGINE_SERVICES.any({ name => item.target == "ui.$name" }) { return }
+    for u in item.callers {
+        if u.kind == "test" || is_tests(u.file) || !ours(u.file) { continue }
+        let home = r.package(u.file)
+        if is_app(home) || r.kind(home) == .Some(.Host) { continue }
+        f.add(home, "layers", [
+            "${u.file}:${u.line}: ${u.name} uses ${item.target}: move native access to the window loop or a host package"
+        ])
+    }
 }
 /// The tests of a file, by the line where each begins, and whether they are tagged as live.
 priv fn tests_with_tags(text: str) -> Vec<(u64, bool)> {
@@ -87,9 +100,14 @@ priv fn tests_with_tags(text: str) -> Vec<(u64, bool)> {
     }
     out
 }
-/// The rule `live`. It counts for the engine too.
-fn Findings.add_live_tags(mut f: Findings, r: Repo, live: Set<TestPlace>) needs { std.sys.Fs } fails { StyleError } {
-    let left = live.clone()
+/// Native access in production and the rule `live` for tests, including the engine's.
+fn Findings.check_live_users(mut f: Findings, r: Repo, live: Vec<UsersOfItem>)
+    needs { std.sys.Fs } fails { StyleError } {
+    let left = Set.new<TestPlace>()
+    for item in live {
+        f.check_window_hosts(r, item)
+        for u in item.callers { if u.kind == "test" { left.insert(TestPlace { file: u.file.clone(), line: u.line }) } }
+    }
     for path in r.paths {
         let text = tools.common.read_text("${r.root}/$path") ?? fail StyleError { reason: "style: $path can't be read" }
         let wrong: Vec<str> = []

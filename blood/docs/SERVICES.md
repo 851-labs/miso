@@ -42,13 +42,13 @@ Start with a file beside the contract. Add a package when a caller can then avoi
 | A connection to another program | [`apps/text/client/connection`](../apps/text/client/connection/) talks to [`apps/text/server`](../apps/text/server/) |
 | Examples that need a believable world | [`apps/code/simulation`](../apps/code/simulation/) lets a gallery advance time and play out a chat |
 
-Name implementations for what they do. Add a second one when a caller needs it. A fake used by one test belongs in the same file as that test. Keep scripted scenarios in the app’s `simulation` package. Install native layers where an app or worker starts and substitutes where a test or sample starts. Keep the choice out of the feature.
+Name implementations for what they do. Add a second one when a caller needs it. A fake used by one test belongs in the same file as that test. Keep scripted scenarios in the app’s `simulation` folder. Install native layers where an app or worker starts and substitutes where a test or sample starts. Keep the choice out of the feature.
 
 ## In-memory services
 
 For one implementation use a file such as [search/memory.blood](../apps/text/protocol/search/memory.blood). When the implementation grows, group its files in [memory/](../apps/text/protocol/project/memory/) and keep the service in its existing namespace. Name the state after the data it owns. For example, `InMemoryProject` borrows a `Mutex<ProjectState>` for one test or demo.
 
-Keep shared assertions in `contract.blood` or [contracts/](../apps/text/protocol/source_control/contracts/). Put the tests that call them beside the in-memory and live implementations. [Text’s gallery](../apps/text/samples.blood) owns the scenarios shown by the app.
+Keep shared assertions in `contract.blood` or [contracts/](../apps/text/protocol/source_control/contracts/). Put the tests that call them beside the in-memory and live implementations. [Text’s gallery](../apps/text/simulation/pictures.blood) owns the scenarios shown by the app.
 
 ## Simulate an app
 
