@@ -1,0 +1,1 @@
+- Switching off delayed Auto Save also cancels a save that was about to run.

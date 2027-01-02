@@ -1,0 +1,1 @@
+- Miso Code reports when OpenCode can’t copy a chat instead of opening an empty chat or waiting indefinitely.
