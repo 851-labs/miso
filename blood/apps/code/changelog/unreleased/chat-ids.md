@@ -1,1 +1,1 @@
-- After Rewind or Retry, restarting Miso Code no longer mixes up new messages with earlier ones in the same chat.
+- After Rewind or Retry, a fork or a restart of Miso Code no longer mixes up new messages with earlier ones in the same chat.
