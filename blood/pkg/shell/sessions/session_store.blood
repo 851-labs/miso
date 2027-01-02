@@ -46,11 +46,11 @@ priv fn SessionStore.index_of(s: SessionStore, id: shell.Id) -> Option<u64> {
 priv fn SessionStore.ids_in_group(s: SessionStore, group: str) -> Vec<shell.Id> {
     [k.id for k in s.sessions if k.group == group]
 }
-/// Sends it to every window that watches the group, but not to the one in slot `except`.
-priv fn SessionStore.send_update(mut s: SessionStore, group: str, except: Option<u64>, messages: ServerMessage) {
-    for w in mut s.clients {
-        if w.groups.contains(group) && except != .Some(w.client_slot) { w.messages.push(messages.clone()) }
-    }
+priv fn SessionStore.watcher(s: SessionStore, client_slot: u64, group: str) -> Option<u64> {
+    s.clients.find_index({ w => w.client_slot == client_slot && w.groups.contains(group) })
+}
+priv fn SessionStore.send_update(mut s: SessionStore, group: str, message: ServerMessage) {
+    for w in mut s.clients { if w.groups.contains(group) { w.messages.push(message.clone()) } }
 }
 
 /// A window connects, in a slot of its own.
@@ -80,7 +80,7 @@ priv fn SessionStore.resize(mut s: SessionStore, i: u64) needs { shell.Shell } {
     if (s.sessions[i].screen.cols(), s.sessions[i].screen.rows()) == (viewport.size.cols, viewport.size.rows) { return }
     s.sessions[i].screen.resize(viewport.size.cols, viewport.size.rows)
     shell.Shell.resize(id, viewport.size)
-    s.send_update(group, .None, .Resized { group: group.clone(), id, size: viewport.size })
+    s.send_update(group, .Resized { group: group.clone(), id, size: viewport.size })
 }
 
 priv fn SessionStore.subscribe(mut s: SessionStore, client_slot: u64, groups: Vec<str>) needs { shell.Shell } {
@@ -111,6 +111,35 @@ priv fn SessionStore.queue_group(mut s: SessionStore, i: u64, group: str) {
     for id in ids { if !s.clients[i].needs_screen.contains(id) { s.clients[i].needs_screen.push(id) } }
     s.clients[i].messages.push(.GroupShells { group: group.clone(), ids })
 }
+/// A shell may start on behalf of a group that its opener doesn't currently show. Only viewers keep a viewport.
+priv fn SessionStore.open_shell(
+    mut s: SessionStore, client_slot: u64, request_id: core.RequestId, group: str, command: shell.Command
+    viewport: Viewport
+) needs { shell.Shell } {
+    if s.sessions.len() >= MAX_SHELLS {
+        return s.refuse(client_slot, request_id, group, "$MAX_SHELLS are open already")
+    }
+    let i = s.clients.find_index({ w => w.client_slot == client_slot }) ?? return
+    let id = shell.Shell.open(command, viewport.size)
+    let screen = terminal.Terminal.new(viewport.size.cols, viewport.size.rows, HISTORY_ROWS)
+    screen.set_colors(viewport.colors)
+    let watches = s.clients[i].groups.contains(group)
+    if watches { s.clients[i].viewports.push((id, viewport)) }
+    s.sessions.push(Session {
+        id, group: group.clone(), screen: move screen, size_owner: if watches { .Some(client_slot) } else { .None }
+    })
+    let ids = s.ids_in_group(group)
+    // Each window creates its tab first, then sizes it before any output can arrive.
+    for w in mut s.clients {
+        if w.client_slot == client_slot {
+            w.messages.push(.Opened { request_id, group: group.clone(), id })
+        } else if w.groups.contains(group) {
+            w.messages.push(.GroupShells { group: group.clone(), ids: ids.clone() })
+        } else { continue }
+        w.messages.push(.Resized { group: group.clone(), id, size: viewport.size })
+    }
+}
+
 /// Handles a request of the window in this slot.
 pub fn SessionStore.handle_request(
     mut s: SessionStore, client_slot: u64, request_id: core.RequestId, body: RequestBody
@@ -120,28 +149,18 @@ pub fn SessionStore.handle_request(
             let .Terminal(viewport) = stdio else {
                 return s.refuse(client_slot, request_id, group, "it can’t run programs without a terminal yet")
             }
-            if s.sessions.len() >= MAX_SHELLS {
-                return s.refuse(client_slot, request_id, group, "$MAX_SHELLS are open already")
-            }
-            let .Some(i) = s.clients.find_index({ w => w.client_slot == client_slot }) else { return }
-            let id = shell.Shell.open(command, viewport.size)
-            let screen = terminal.Terminal.new(viewport.size.cols, viewport.size.rows, HISTORY_ROWS)
-            screen.set_colors(viewport.colors)
-            s.sessions.push(Session { id, group: group.clone(), screen: move screen, size_owner: .Some(client_slot) })
-            s.clients[i].viewports.push((id, viewport))
-            s.clients[i].messages.push(.Opened { request_id, group: group.clone(), id })
-            s.clients[i].messages.push(.Resized { group: group.clone(), id, size: viewport.size })
-            s.send_update(group, .Some(client_slot), .GroupShells { group: group.clone(), ids: s.ids_in_group(group) })
+            s.open_shell(client_slot, request_id, group, command, viewport)
         }
         .Write { id, text } => if s.index_of(id) is .Some(_) { shell.Shell.write(id, text) }
         .SetViewport { id, viewport } => if s.index_of(id) is .Some(i) {
-            let w = s.clients.find_index({ w => w.client_slot == client_slot }) ?? return
+            let w = s.watcher(client_slot, s.sessions[i].group) ?? return
             s.clients[w].viewports.retain { r => r.0 != id }
             s.clients[w].viewports.push((id, viewport))
             if s.sessions[i].size_owner is .None { s.sessions[i].size_owner = .Some(client_slot) }
             if s.sessions[i].size_owner == .Some(client_slot) { s.resize(i) }
         }
         .Claim(id) => if s.index_of(id) is .Some(i) && s.sessions[i].size_owner != .Some(client_slot) {
+            if s.watcher(client_slot, s.sessions[i].group) is .None { return }
             s.sessions[i].size_owner = .Some(client_slot)
             s.resize(i)
         }
@@ -158,7 +177,7 @@ pub fn SessionStore.handle_request(
         .Close(id) => if s.index_of(id) is .Some(i) {
             let group = s.sessions[i].group.clone()
             s.close(id)
-            s.send_update(group, .None, .GroupShells { group: group.clone(), ids: s.ids_in_group(group) })
+            s.send_update(group, .GroupShells { group: group.clone(), ids: s.ids_in_group(group) })
         }
         .QueryForeground(id) => if s.index_of(id) is .Some(_) { shell.Shell.query_foreground(id) }
         .Subscribe(groups) => s.subscribe(client_slot, groups)
@@ -170,7 +189,7 @@ pub fn SessionStore.handle_request(
             }
             for group in groups {
                 s.close_group(group)
-                s.send_update(group, .None, .GroupShells { group: group.clone(), ids: [] })
+                s.send_update(group, .GroupShells { group: group.clone(), ids: [] })
             }
         }
         .Flush(flush_id) => for w in mut s.clients { if w.client_slot == client_slot { w.flush_id = flush_id } }
@@ -217,7 +236,7 @@ pub fn SessionStore.on_shell_event(mut s: SessionStore, move h: shell.ShellEvent
     }
     let ends = h.event is .Ended(_) | .Failed(_) | .ServerLost
     if ends { for k in 0..s.clients.len() { s.send_screens(k, .Some(h.id)) } }
-    s.send_update(group, .None, .ShellEvent { group: group.clone(), id: h.id, event: move h.event })
+    s.send_update(group, .ShellEvent { group: group.clone(), id: h.id, event: move h.event })
     if ends { s.forget(h.id) }
 }
 priv fn Client.push_output(mut w: Client, group: str, id: shell.Id, bytes: Vec<u8>) {
