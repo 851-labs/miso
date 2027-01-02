@@ -1,0 +1,76 @@
+/// The search worker with a disk and clock of its own.
+namespace miso_text.server.search
+
+test "a cancelled list cannot be used when the next search returns to the same project" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.sys.MemFs, fs.disk.NoProcesses } {
+        std.sys.Fs.make_dir_all("/a/src")?
+        std.sys.write_text("/a/one", "a")?
+        std.sys.write_text("/a/src/two", "a")?
+        let git = git.GitProgram { paths: [], env: [] }
+        let s = ServerState.new()
+        s.set_request(search_in("/a", 1))
+        let _ = s.take_request()
+        let asked: u64 = 0
+        let cancelled = list_project_files("/a", git, 10, 0) { =>
+            asked += 1
+            // Stop before entering src. The next request arrives before the worker checks again.
+            if asked == 3 { s.set_request(search_in("/b", 2)) }
+            let wanted = s.is_about("/a")
+            if !wanted { s.set_request(search_in("/a", 3)) }
+            wanted
+        }
+        assert cancelled is .None && s.is_about("/a")
+        let full = list_project_files("/a", git, 10, 0, { => s.is_about("/a") }) ?? fail std.NotFound {}
+        assert full.is_whole && full.paths == ["one", "src/two"]
+        let limited = list_project_files("/a", git, 1, 0, { => true }) ?? fail std.NotFound {}
+        assert !limited.is_whole && limited.paths == ["one"]
+    }
+}
+
+priv fn search_result(
+    mut client: worker.ClientEndState<miso_text.protocol.search.Request, miso_text.protocol.search.Response>
+    root: str, id: u64
+) -> str needs { std.tasks.Tasks } {
+    client.send_latest(search_in(root, id), { _ => true })
+    std.tasks.sleep(std.time.millis(10)) ?? ()
+    miso_text.protocol.search.describe_result(client.take_events_if({ _ => true }), .new(id)) ?? "unfinished"
+}
+
+test "two names share the empty list and a change, another project or a stop makes the worker list files again" {
+    provide {
+        std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.sys.MemFs, fs.disk.NoProcesses
+        worker.Wake.Silent, fs.disk.FakeDisk
+    } {
+        std.sys.Fs.make_dir_all("/a")?
+        std.sys.Fs.make_dir_all("/b")?
+        std.sys.write_text("/b/two", "a")?
+        let (
+            client, worker_end
+        ) = worker.open_ends<miso_text.protocol.search.Request, miso_text.protocol.search.Response>()
+        defer worker.close_worker_end<miso_text.protocol.search.Request, miso_text.protocol.search.Response>(
+            move worker_end
+        )
+        defer worker.ClientEndState.release<miso_text.protocol.search.Request, miso_text.protocol.search.Response>(
+            move client
+        )
+        scope {
+            let serving = fork { run_worker(worker_end, git.GitProgram { paths: [], env: [] }) }
+            defer std.tasks.Task.cancel(move serving)
+            assert search_result(mut client, "/a", 1) == "Nothing"
+            // Without a watch event the second search still has the complete, empty list.
+            std.sys.write_text("/a/one", "a")?
+            assert search_result(mut client, "/a/.", 2) == "Nothing"
+            fs.disk.FakeDiskControl.signal_change()
+            std.tasks.sleep(std.time.millis(10)) ?? ()
+            assert client.take_events_if({ _ => true }) == [
+                miso_text.protocol.search.Response { request_id: .new(2), event: .Changed }
+            ]
+            assert search_result(mut client, "/a", 3) == "one 1, Nothing"
+            assert search_result(mut client, "/b", 4) == "two 1, Nothing"
+            client.send_latest(miso_text.protocol.search.Request { request_id: .new(5), body: .Stop }, { _ => true })
+            std.tasks.sleep(std.time.millis(10)) ?? ()
+            std.sys.write_text("/b/three", "a")?
+            assert search_result(mut client, "/b", 6) == "three 1, two 1, Nothing"
+        }
+    }
+}

@@ -7,10 +7,13 @@ namespace kit.scroll
 
 pub struct HorizontalAreas {
     /// The areas that ever moved, by their keys.
-    priv states: Map<u64, ScrollState> = Map.new()
-    /// Areas that were removed, on their way back to the start, for what still shows them as it fades.
-    priv returning: Map<u64, ScrollState> = Map.new()
+    priv states: Map<u64, AreaScroll> = Map.new()
     priv gesture: WheelGesture = WheelGesture {}
+}
+@derive(Copy) priv enum AreaScroll {
+    Active(ScrollState)
+    /// A removed area glides back to the start while it fades.
+    Returning(ScrollState)
 }
 /// An area as it was laid out: `viewport_len` of it shows, and `max_offset` more is out of sight.
 @derive(Copy) pub struct HorizontalArea { pub key: u64, pub viewport_len: f32, pub max_offset: f32 }
@@ -60,43 +63,50 @@ priv fn AreaWheel.target(e: AreaWheel) -> WheelTarget {
 }
 
 pub fn HorizontalAreas.new() -> HorizontalAreas { HorizontalAreas {} }
+priv fn HorizontalAreas.find_active_state(s: HorizontalAreas, key: u64) -> Option<ScrollState> {
+    let scroll = s.states.lookup(key)?
+    match scroll { .Active(state) => .Some(state), .Returning(_) => .None }
+}
 /// How far along an area is that can go to `max_offset`, on whole pixels. Past an end it is stretched.
 pub fn HorizontalAreas.offset(s: HorizontalAreas, key: u64, max_offset: f32, now: u64) -> f32 {
-    // Lines that wrap have nowhere to come back from.
-    let returning: Option<ScrollState> = if max_offset > 0.0 { s.returning.lookup(key) } else { .None }
-    let state = s.states.lookup(key) ?? returning ?? return 0.0
+    let scroll = s.states.lookup(key) ?? return 0.0
+    let state = match scroll {
+        .Active(state) => state
+        // Lines that wrap have nowhere to come back from.
+        .Returning(state) => if max_offset > 0.0 { state } else { return 0.0 }
+    }
     ui.engine.on_pixels(state.offset_within(now, max_offset))
 }
 /// Whether the area or its scroller moves by itself.
 pub fn HorizontalAreas.is_animating(s: HorizontalAreas, key: u64, now: u64) -> bool {
-    if s.states.lookup(key) is .Some(state) { return state.is_animating(now) }
-    match s.returning.lookup(key) { .Some(state) => state.is_moving(now), .None => false }
+    let scroll = s.states.lookup(key) ?? return false
+    match scroll { .Active(state) => state.is_animating(now), .Returning(state) => state.is_moving(now) }
 }
 /// How much of the scroller shows, from 0 to 1.
 pub fn HorizontalAreas.scroller_alpha(s: HorizontalAreas, key: u64, now: u64) -> f32 {
-    let .Some(state) = s.states.lookup(key) else { return 0.0 }
+    let state = s.find_active_state(key) ?? return 0.0
     match state.bar { .Some(bar) => if bar.gone(now) { 0.0 } else { bar.alpha(now) }, .None => 0.0 }
 }
 /// Puts an area at `x` at once.
 pub fn HorizontalAreas.jump_to(mut s: HorizontalAreas, area: HorizontalArea, x: f32, now: u64) {
     let state = s.state_of(area, now)
     state.jump_to(x)
-    s.states.insert(area.key, state)
+    s.states.insert(area.key, .Active(state))
 }
 /// Lets go of an area, which glides back to its start, as when its lines wrap.
 pub fn HorizontalAreas.remove(mut s: HorizontalAreas, key: u64, now: u64) {
-    let .Some(state) = s.states.lookup(key) else { return }
-    let _ = s.states.remove(key)
-    state.roll = state.roll.glide(0.0, now, ui.engine.GLIDE_NS)
-    s.returning.insert(key, state)
+    let .Some(state) = s.find_active_state(key) else { return }
+    state.return_to_start(now)
+    s.states.insert(key, .Returning(state))
 }
 /// The same areas where they come to rest, without the gesture.
 pub fn HorizontalAreas.at_rest(s: HorizontalAreas) -> HorizontalAreas {
     let out = HorizontalAreas {}
-    for (key, state) in s.states.entries() {
+    for (key, scroll) in s.states.entries() {
+        let .Active(state) = scroll else { continue }
         let still = ScrollState { viewport_len: state.viewport_len, content_len: state.content_len }
         still.jump_to(state.target())
-        out.states.insert(key, still)
+        out.states.insert(key, .Active(still))
     }
     out
 }
@@ -136,8 +146,8 @@ pub fn HorizontalAreas.on_wheel(mut s: HorizontalAreas, e: AreaWheel, now: u64) 
     if target is .Area(key) {
         let joins = target != old.target || !old.has_fingers && s.gesture.has_fingers
         let area = if e.under is .Some(area) && area.key == key { e.under } else { e.moving }
-        // One that was removed under the fingers stays where it is.
-        if joins || s.states.contains(key) {
+        // The rest of the gesture leaves a removed area on its way back.
+        if joins || s.find_active_state(key) is .Some(_) {
             s.scroll(key, area, e, if joins && s.gesture.has_fingers { .Began } else { e.phase }, now)
         }
     }
@@ -153,7 +163,7 @@ priv fn HorizontalAreas.gesture_after(s: HorizontalAreas, e: AreaWheel) -> Wheel
     if begins || has_fingers && !g.has_fingers {
         g = WheelGesture { at_ns: e.at_ns }
         // Fingers that land on an area on its way catch it.
-        if e.under is .Some(area) && s.states.lookup(area.key) is .Some(state) && state.is_moving(e.at_ns) {
+        if e.under is .Some(area) && s.find_active_state(area.key) is .Some(state) && state.is_moving(e.at_ns) {
             g.target = .Area(area.key)
         }
     }
@@ -170,7 +180,7 @@ priv fn HorizontalAreas.gesture_after(s: HorizontalAreas, e: AreaWheel) -> Wheel
 }
 /// Lets go of an area that the fingers have left for something else.
 priv fn HorizontalAreas.release(mut s: HorizontalAreas, key: u64, e: AreaWheel, now: u64) {
-    if s.states.lookup(key) is .Some(state) && state.swipe.down {
+    if s.find_active_state(key) is .Some(state) && state.swipe.down {
         s.scroll(key, .None, AreaWheel { dx: 0.0, dy: 0.0, momentum: .None, ..e }, .Cancelled, now)
     }
 }
@@ -178,15 +188,15 @@ priv fn HorizontalAreas.scroll(
     mut s: HorizontalAreas, key: u64, area: Option<HorizontalArea>, e: AreaWheel, phase: ui.ScrollPhase, now: u64
 ) {
     let state = match area {
-        .Some(area) => s.state_of(area, now), .None => s.states.lookup(key) ?? ScrollState.new()
+        .Some(area) => s.state_of(area, now), .None => s.find_active_state(key) ?? ScrollState.new()
     }
     let AreaWheel { dx: by, precise, momentum, at_ns, .. } = e
     state.on(.Wheel { by, precise, phase, momentum, at_ns }, now)
-    s.states.insert(key, state)
+    s.states.insert(key, .Active(state))
 }
 /// The state of an area with the size that it has now.
 priv fn HorizontalAreas.state_of(s: HorizontalAreas, area: HorizontalArea, now: u64) -> ScrollState {
-    let state = s.states.lookup(area.key) ?? ScrollState.new()
+    let state = s.find_active_state(area.key) ?? ScrollState.new()
     let content_len = area.viewport_len + area.max_offset
     if state.viewport_len != area.viewport_len || state.content_len != content_len {
         state.on(.Sized { viewport_len: area.viewport_len, content_len }, now)

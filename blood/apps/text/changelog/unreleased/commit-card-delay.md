@@ -1,0 +1,1 @@
+- In Source Control, commit details no longer open too soon when you switch between File History and Changes.

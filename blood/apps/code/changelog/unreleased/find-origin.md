@@ -1,0 +1,1 @@
+- When you reopen Find in a file, a search with no matches now returns the caret to the start of the current selection.
