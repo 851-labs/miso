@@ -1,1 +1,1 @@
-- HTML files have the same preview as Markdown files: a button with an eye at the end of the path, or ⇧⌘V, shows the page in place of the text. Links to other pages open in your browser.
+- HTML files have the same preview as Markdown files. The eye button at the end of the path or ⇧⌘V shows the page in place of the text. Links to other pages open in your browser once per click.
