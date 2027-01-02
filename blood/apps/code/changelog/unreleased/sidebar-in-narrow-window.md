@@ -1,0 +1,1 @@
+- In a narrow window, Toggle Sidebar no longer leaves the sidebar hidden because the inspector came back into its place.
