@@ -1,0 +1,1 @@
+- In a side-by-side diff with only deleted lines, Select All now selects the whole left side.
