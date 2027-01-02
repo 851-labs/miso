@@ -120,11 +120,17 @@ priv fn State.strip(s: State, pane: Pane) -> f32 { std.f32.floor(pane.code - s.f
 /// colors stay as they are, and only the code is blurred.
 @derive(Copy, Eq) priv enum BackgroundPart { All, Code, Strip }
 
+/// The bar beside a line that changed.
+priv const BAR_WIDTH: f32 = 4.0
+/// That of a removed line, so that its color isn't all that says so.
+priv const RIBS: ui.Stripes = ui.Stripes { period: 4.0, height: 2.0 }
+
 /// Everything behind the code.
 priv fn State.paint_background(
     s: State, mut v: ui.View<Msg>, p: kit.Palette, panes: [Pane], down: f32, part: BackgroundPart
 ) {
     let picked = s.line_selection
+    let has_bars = s.shown_indicators() is .Bars
     if panes.len() > 1 { for pane in panes { s.paint_empty_side(mut v, p, pane, down, part) } }
     for r in s.visible_rows(down) {
         let (y, h) = (s.heights.top(r) - down, s.heights.height(r))
@@ -146,13 +152,21 @@ priv fn State.paint_background(
             let at = match part { .All => whole, .Code => code, .Strip => strip }
             let .Some(line) = s.rows[r].line_on(pane.side) else { continue }
             let file = s.rows[r].file.to_u64()
-            if tint(s.files[file].file.lines[line].change, p) is .Some(ink) {
+            let change = s.files[file].file.lines[line].change
+            if s.options.style.has_backgrounds && tint(change, p) is .Some(ink) {
                 let _ = v.paint_rect(ui.PaintRect { at, fill: ink.scale_alpha(tint_opacity(p)) })
             }
             if picked is .Some(q) && q.side == pane.side && q.file == file
                 && line >= std.num.min(q.anchor, q.head) && line <= std.num.max(q.anchor, q.head) {
                 let fill = if p.is_key && s.focused { p.text_selection } else { p.text_selection_inactive }
                 let _ = v.paint_rect(ui.PaintRect { at, fill })
+            }
+            if has_bars && part != .Code && tint(change, p) is .Some(ink) {
+                let ribs = if change is .Removed { ui.Stripes { offset: s.cut_top(r) ?? 0.0, ..RIBS } } else {
+                    ui.Stripes {}
+                }
+                let bar = ui.Rect.new(pane.x, y, BAR_WIDTH, h)
+                let _ = v.paint_rect(ui.PaintRect { at: bar, fill: ink, stripes: ribs })
             }
         }
     }
@@ -176,10 +190,20 @@ priv fn State.paint_empty_side(
         let top = s.heights.top(from) - down
         let all = ui.Rect.new(pane.x, top, pane.w, s.heights.top(r) - down - top)
         let (strip, code) = all.split_left(s.strip(pane), 0.0)
-        if part != .Code { let _ = v.paint_rect(ui.PaintRect { at: strip, fill: p.quaternary_fill }) }
+        let fill = p.primary_fill.scale_alpha(0.75)
+        let cut = s.cut_top(from) ?? 0.0
+        if part != .Code {
+            // Numbers have a column. Without them the stripes go to the edge.
+            let _ = v.paint_rect(if s.options.style.has_line_numbers {
+                ui.PaintRect { at: strip, fill: p.quaternary_fill }
+            } else {
+                ui.PaintRect { at: strip, fill, stripes: ui.Stripes { offset: cut, ..HATCHING } }
+            })
+        }
         if part == .Strip { continue }
-        let stripes = ui.Stripes { offset: s.cut_top(from) ?? 0.0, ..HATCHING }
-        let _ = v.paint_rect(ui.PaintRect { at: code, fill: p.primary_fill.scale_alpha(0.75), stripes })
+        // They go on from those in the strip.
+        let stripes = ui.Stripes { offset: cut + strip.w, ..HATCHING }
+        let _ = v.paint_rect(ui.PaintRect { at: code, fill, stripes })
     }
 }
 /// A row of code whose line is only on the other side.
@@ -220,8 +244,15 @@ priv fn State.paint_number(s: State, mut v: ui.View<Msg>, p: kit.Palette, r: Vis
     let font = kit.cells.font()
     let one = s.number_width()
     let l: view Line = s.files[r.file].file.lines[r.line]
-    let ink = if tint(l.change, p) is .Some(ink) { ui.Color.over_srgb(p.tertiary, ink, 0.6) } else { p.tertiary }
-    let columns: [u64; 2] = match r.pane.side { .Both => [l.old, l.new], .Old => [l.old, 0], .New => [l.new, 0] }
+    let indicators = s.shown_indicators()
+    let ink = match tint(l.change, p) {
+        // Beside a bar a number has all of its color.
+        .Some(ink) => if indicators is .Bars { ink } else { ui.Color.over_srgb(p.tertiary, ink, 0.6) }
+        .None => p.tertiary
+    }
+    let columns: [u64; 2] = if !s.options.style.has_line_numbers { [0, 0] } else {
+        match r.pane.side { .Both => [l.old, l.new], .Old => [l.old, 0], .New => [l.new, 0] }
+    }
     for i in 0..columns.len() {
         if columns[i] == 0 { continue }
         kit.gutter_row(mut v, kit.GutterRow {
@@ -231,7 +262,7 @@ priv fn State.paint_number(s: State, mut v: ui.View<Msg>, p: kit.Palette, r: Vis
             number: .Some(columns[i])
         }, p)
     }
-    if tint(l.change, p) is .Some(ink) {
+    if indicators is .Signs && tint(l.change, p) is .Some(ink) {
         let x = r.pane.x + r.pane.code - s.frame.letter * 1.5
         let _ = v.paint_text(sign(l.change), ui.PaintText {
             at: ui.Rect.new(x, y, s.frame.letter + 8.0, LINE_HEIGHT), color: ink, font
@@ -255,12 +286,14 @@ priv fn State.paint_code_row(s: State, mut v: ui.View<Msg>, p: kit.Palette, r: V
     let chosen = if p.is_key && s.focused { p.text_selection } else { p.text_selection_inactive }
     let l: view Line = s.files[r.file].file.lines[r.line]
     if tint(l.change, p) is .Some(ink) {
-        for part in s.files[r.file].colors.words_of(r.line) {
+        // Without a background under it a mark is as strong as both together.
+        let strength: f32 = if s.options.style.has_backgrounds { 1.8 } else { 2.4 }
+        for part in s.files[r.file].colors.changes_in(r.line) {
             let (a, b) = (std.num.max(part.from, r.run.lo), std.num.min(part.to, r.run.hi))
             if a >= b { continue }
             let x = r.run.x_of(a)
             let at = ui.Rect.new(x - across, y + 1.0, r.run.x_of(b) - x, LINE_HEIGHT - 2.0)
-            let fill = ink.scale_alpha(tint_opacity(p) * 1.8)
+            let fill = ink.scale_alpha(tint_opacity(p) * strength)
             let _ = v.paint_rect(ui.PaintRect { at, fill, radius: p.clamped_radius(3.0) })
         }
     }
