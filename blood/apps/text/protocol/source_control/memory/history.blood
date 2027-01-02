@@ -9,9 +9,30 @@ pub struct MemoryCommit {
     priv tree: std.BTreeMap<str, str>
 }
 pub struct MemoryChange {
-    pub file: CommitFile
-    pub before: Option<str>
-    pub after: Option<str>
+    pub path: str
+    pub change: MemoryFileChange
+}
+pub enum MemoryFileChange {
+    Added(str)
+    Deleted(str)
+    Modified { before: str, after: str }
+    /// Only files with the same text count as renames here.
+    Renamed { from: str, text: str }
+}
+priv fn MemoryChange.commit_file(f: MemoryChange) -> CommitFile {
+    let change: Change = match f.change {
+        .Added(_) => .Added, .Deleted(_) => .Deleted, .Modified { .. } => .Modified
+        .Renamed { from, .. } => .Renamed(from.clone())
+    }
+    CommitFile { path: f.path.clone(), change }
+}
+fn MemoryFileChange.texts(change: MemoryFileChange) -> (Option<str>, Option<str>) {
+    match change {
+        .Added(text) => (.None, .Some(text.clone()))
+        .Deleted(text) => (.Some(text.clone()), .None)
+        .Modified { before, after } => (.Some(before.clone()), .Some(after.clone()))
+        .Renamed { text, .. } => (.Some(text.clone()), .Some(text.clone()))
+    }
 }
 /// An id that looks like one of git, for the commit with this number.
 pub fn memory_commit_id(number: u64) -> str {
@@ -20,36 +41,30 @@ pub fn memory_commit_id(number: u64) -> str {
 }
 /// Commits everything: then the last commit, the index and the disk have these files.
 pub fn RepositoryState.add_commit(mut w: RepositoryState, message: str, files: [(str, str)], time_s: i64 = 0) {
-    w.head = .Some(file_tree(files))
     w.index = file_tree(files)
     w.disk = file_tree(files)
     w.record_commit(message, false, time_s)
 }
-/// Puts what is in `head` at the top of the commits, or in place of the last one. It isn't pushed yet if the branch
-/// follows one of a remote.
+/// Commits the index, replacing the last commit for an amendment.
 fn RepositoryState.record_commit(mut w: RepositoryState, message: str, is_amend: bool, time_s: i64 = 0) {
     let number = w.next_commit_number()
     let older = std.mem.replace(mut w.commits, [])
-    if is_amend && !older.is_empty() {
+    if is_amend {
         // Index zero exists. The amended commit replaces this one.
         let _ = try older.remove(0)
     } else if w.upstream is .Some(u) {
         w.upstream = .Some(miso_text.protocol.project.UpstreamBranch { ahead: u.ahead + 1, ..u.clone() })
     }
-    if !is_amend && w.push_branch is .Some(to) && !to.is_new {
-        w.push_branch = .Some(miso_text.protocol.project.PushBranch { ahead: to.ahead + 1, ..to.clone() })
+    if !is_amend && w.push_branch is .Some(to) && to.comparison is .Known { ahead, behind } {
+        w.push_branch = .Some(miso_text.protocol.project.PushBranch {
+            name: to.name.clone(), comparison: .Known { ahead: ahead + 1, behind }
+        })
     }
-    for c in mut older { c.commit.refs.retain { r => !(r.kind is .CurrentBranch) } }
-    let nothing = std.BTreeMap.new<str, str>()
-    let (parents, before): (Vec<str>, std.BTreeMap<str, str>) = if older.is_empty() { ([], nothing.clone()) } else {
+    let (parents, before): (Vec<str>, std.BTreeMap<str, str>) = if older.is_empty() { ([], file_tree([])) } else {
         ([older[0].commit.id.clone()], older[0].tree.clone())
     }
-    let latest = memory_commit(number, message, parents, before, w.head.clone() ?? nothing)
+    let latest = memory_commit(number, message, parents, before, w.index)
     latest.commit.time_s = time_s
-    if w.branch is .Some(name) {
-        let here = CommitRef { name: name.clone(), kind: .CurrentBranch }
-        latest.commit.refs.push(move here)
-    }
     if w.upstream is .Some(_) { latest.commit.sync = .NotPushed }
     w.commits.push(move latest)
     w.commits.append_move(move older)
@@ -61,21 +76,20 @@ fn memory_commit(
     let changed: Vec<MemoryChange> = []
     let gone = [p.clone() for p in old.keys_cloned() if !new.contains(p)]
     for path in new.keys_cloned() {
-        let (before, after) = (old.get_cloned(path), new.get_cloned(path))
-        if before == after { continue }
-        // Git takes a file with the same text for one that was renamed.
-        let from = gone.find_index({ g => before is .None && old.get_cloned(g) == after })
-        let (change, before): (Change, Option<str>) = if from is .Some(i) {
-            (.Renamed(gone.remove(i) ?? ""), after.clone())
-        } else if before is .None { (.Added, .None) } else { (.Modified, before.clone()) }
-        let file = CommitFile { path: path.clone(), change: move change }
-        changed.push(MemoryChange { file: move file, before: move before, after: move after })
+        let after = new.get_cloned(path) ?? continue
+        let change: MemoryFileChange = if old.get_cloned(path) is .Some(before) {
+            if before == after { continue }
+            .Modified { before, after }
+        } else if gone.find_index({ g => old.get_cloned(g) is .Some(text) && text == after }) is .Some(i) {
+            .Renamed { from: gone.remove(i) ?? "", text: after }
+        } else { .Added(after) }
+        changed.push(MemoryChange { path: path.clone(), change })
     }
     for path in gone {
-        let file = CommitFile { path: path.clone(), change: .Deleted }
-        changed.push(MemoryChange { file: move file, before: old.get_cloned(path), after: .None })
+        let before = old.get_cloned(path) ?? continue
+        changed.push(MemoryChange { path: path.clone(), change: .Deleted(before) })
     }
-    changed.sort_by({ a, b => a.file.path.cmp(b.file.path) })
+    changed.sort_by({ a, b => a.path.cmp(b.path) })
     MemoryCommit {
         commit: Commit {
             id: memory_commit_id(number), parents: parents.clone(), author: "Ada", email: "ada@example.com", time_s: 0
@@ -88,13 +102,15 @@ fn RepositoryState.commits_event(
     w: RepositoryState, range: CommitRange
 ) -> Event {
     let skip: u64 = if range.from is .Some(at) { at.skip } else { 0 }
-    let head = if range.from is .Some(at) { at.head.clone() } else if w.commits.is_empty() { "" } else {
-        w.commits[0].commit.id.clone()
-    }
+    let head = if range.from is .Some(at) { at.head.clone() } else { w.last_commit_id() ?? "" }
     // What came since isn't in the later parts.
     let first = w.commits.find_index({ c => c.commit.id == head }) ?? 0
     let all = if range.path is .Some(path) { commits_of_file(w.commits[first..], path) } else {
         [c.commit.clone() for c in w.commits[first..]]
+    }
+    // The first match for a file or an older page needn't be the checked-out commit.
+    if w.branch is .Some(name) && !all.is_empty() && all[0].id == w.commits[0].commit.id {
+        all[0].refs.push(CommitRef { name: name.clone(), kind: .CurrentBranch })
     }
     let end = std.num.min(skip + range.count, all.len())
     let start = std.num.min(skip, end)
@@ -109,8 +125,8 @@ fn RepositoryState.commits_event(
 priv fn commits_of_file(commits: [MemoryCommit], path: str) -> Vec<Commit> {
     let (out, path): (Vec<Commit>, str) = ([], path.clone())
     for c in commits {
-        let i = c.files.find_index({ f => f.file.path == path }) ?? continue
-        let file = c.files[i].file.clone()
+        let i = c.files.find_index({ f => f.path == path }) ?? continue
+        let file = c.files[i].commit_file()
         if file.change is .Renamed(old) { path = old.clone() }
         out.push(Commit { file: .Some(move file), ..c.commit.clone() })
     }
@@ -127,19 +143,19 @@ priv fn RepositoryState.commit_with(w: RepositoryState, id: str) -> Option<Memor
 }
 fn RepositoryState.commit_files_event(w: RepositoryState, id: str) -> Event {
     let c = w.commit_with(id) ?? return .Failed(.Unreadable)
-    .CommitFiles { commit: id.clone(), files: [f.file.clone() for f in c.files], has_more: false }
+    .CommitFiles { commit: id.clone(), files: [f.commit_file() for f in c.files], has_more: false }
 }
 /// How a file was before this commit and after it.
 fn RepositoryState.texts_in_commit(w: RepositoryState, id: str, path: str) -> (Option<str>, Option<str>) {
     let c = w.commit_with(id) ?? return (.None, .None)
-    for f in c.files { if f.file.path == path { return (f.before.clone(), f.after.clone()) } }
+    for f in c.files { if f.path == path { return f.change.texts() } }
     (.None, .None)
 }
 /// Where a file was before this commit renamed it.
 fn RepositoryState.old_path_in_commit(w: RepositoryState, id: str, path: str) -> Option<str> {
     let c = w.commit_with(id)?
     for f in c.files {
-        if f.file.path == path && f.file.change is .Renamed(old) { return .Some(old.clone()) }
+        if f.path == path && f.change is .Renamed { from, .. } { return .Some(from.clone()) }
     }
     .None
 }

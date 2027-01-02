@@ -4,12 +4,98 @@ test "a late request to delete an old stash cannot remove its replacement" {
     let w = RepositoryState.new([("a", "1")])
     w.set_disk([("a", "2")])
     w.add_stash("old", 1)
-    let old = w.stashes[0].stash.commit.clone()
+    let old = w.stash_list().stashes[0].commit.clone()
     assert (try w.change_stash(.Delete { commit: old.clone() })) is .Ok(_)
     w.set_disk([("a", "3")])
     w.add_stash("new", 2)
     assert (try w.change_stash(.Delete { commit: old })) is .Err(.Stash(.Gone))
-    assert w.stashes.len() == 1 && w.stashes[0].stash.message == "new"
+    let list = w.stash_list().stashes
+    assert list.len() == 1 && list[0].message == "new" && list[0].time_s == 2
+    assert list[0].untracked_commit is .None
+    assert describe_commit_files(w.commit_files_event(list[0].commit)) == "M a"
+}
+
+test "a failed pop keeps both commits of a stash readable on another branch" {
+    let w = RepositoryState.new([("a", "1")])
+    w.set_disk([("a", "2"), ("new", "")])
+    w.add_stash("both", 42)
+    let saved = w.stash_list().stashes[0].clone()
+    assert saved.untracked_commit is .Some(_) && saved.time_s == 42
+    w.branch = .Some("other")
+    w.set_disk([("a", "1"), ("new", "mine")])
+    let held = std.sync.Mutex.new(move w)
+    let seen: Vec<Response> = []
+    let said = provide { InMemoryRepository(held) } {
+        run_stash_steps("/p", [.Pop(0)], { request_id => take_response(request_id, mut seen) })
+    }
+    let w = std.sync.Mutex.into_inner(move held)
+    assert said == "overwrites new; other, .? new; both on main: M a, A new"
+    assert w.stash_list().stashes == [saved]
+}
+
+test "popping a staged rename checks the old path and restores both paths in the index and on disk" {
+    let w = RepositoryState.new([("old", "")])
+    w.set_disk([("new", "")])
+    w.index = w.disk.clone()
+    w.add_stash("move", 1)
+    let commit = w.stash_list().stashes[0].commit.clone()
+    assert describe_commit_files(w.commit_files_event(commit)) == "R new from old"
+    assert w.status().files.is_empty()
+    w.set_disk([("old", "edit")])
+    let pop = StashChange.Pop { commit }
+    assert (try w.change_stash(pop)) is .Err(.Stash(.WouldOverwrite(files))) && files == ["old"]
+    assert w.disk.get_cloned("old") == .Some("edit") && !w.disk.contains("new")
+    w.set_disk([("old", "")])
+    assert (try w.change_stash(pop)) is .Ok(_)
+    assert w.stashes.is_empty() && !w.disk.contains("old") && !w.index.contains("old")
+    assert w.disk.get_cloned("new") == .Some("") && w.index.get_cloned("new") == .Some("")
+}
+
+test "popping a rename stashed with only the destination staged keeps the later staged deletion" {
+    let w = RepositoryState.new([("old", "text")])
+    w.set_disk([("new", "text")])
+    assert w.write(.Stage { root: "/p", files: .Paths(["new"]) }) is .WriteDone
+    w.add_stash("move", 1)
+    let commit = w.stash_list().stashes[0].commit.clone()
+    w.set_disk([("new", "text")])
+    assert w.write(.Stage { root: "/p", files: .All }) is .WriteDone
+    assert (try w.change_stash(.Pop { commit })) is .Ok(_)
+    assert w.stashes.is_empty() && !w.index.contains("old") && !w.disk.contains("old")
+    assert w.index.get_cloned("new") == .Some("text") && w.disk.get_cloned("new") == .Some("text")
+}
+
+test "popping a committed rename keeps later staged changes at either path" {
+    let w = RepositoryState.new([("old", "text")])
+    w.set_disk([("new", "text")])
+    assert w.write(.Stage { root: "/p", files: .All }) is .WriteDone
+    w.add_stash("move", 1)
+    let saved = w.stash_list().stashes[0].clone()
+    w.add_commit("move", [("new", "text")])
+    let pop = StashChange.Pop { commit: saved.commit.clone() }
+    let deleted = w.clone()
+    w.disk.insert("old", "text")
+    assert w.write(.Stage { root: "/p", files: .All }) is .WriteDone
+    assert (try w.change_stash(pop)) is .Err(.Stash(.WouldOverwrite(paths))) && paths == ["old"]
+    assert describe_status(.Status(w.status())) == "main, A. old"
+    assert w.stash_list().stashes == [saved.clone()]
+
+    deleted.set_disk([])
+    assert deleted.write(.Stage { root: "/p", files: .All }) is .WriteDone
+    assert (try deleted.change_stash(pop)) is .Err(.Stash(.WouldOverwrite(paths))) && paths == ["new"]
+    assert describe_status(.Status(deleted.status())) == "main, D. new"
+    assert deleted.stash_list().stashes == [saved]
+}
+
+test "a recreated rename source appears only once among the files blocking a pop" {
+    let w = RepositoryState.new([("old", "text")])
+    w.set_disk([("new", "text")])
+    assert w.write(.Stage { root: "/p", files: .All }) is .WriteDone
+    w.disk.insert("old", "")
+    let files = w.disk.clone()
+    w.add_stash("move", 1)
+    w.disk = move files
+    let pop = StashChange.Pop { commit: w.stash_list().stashes[0].commit.clone() }
+    assert (try w.change_stash(pop)) is .Err(.Stash(.WouldOverwrite(paths))) && paths == ["old", "new"]
 }
 
 test "the in-memory repository matches Git on stash operations" {

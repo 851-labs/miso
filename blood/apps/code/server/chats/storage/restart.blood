@@ -7,10 +7,25 @@ pub const INTERRUPTED_TEXT: str = "Miso Code quit while this was going on."
 
 priv struct RestoredChat {
     record: ChatRecord
-    /// Older programs can still be finishing when this turn begins.
-    open_turn: str
-    should_start: bool
     should_save: bool
+}
+
+priv fn entry_number(id: str) -> u64 {
+    let number = std.text.parse_u64(id.strip_prefix("entry-") ?? return 0) ?? return 0
+    // A number from disk must leave room for the next entry.
+    if number == std.u64.MAX { 0 } else { number }
+}
+
+/// A retry can leave fewer entries than the last number that Miso Code gave out.
+priv fn last_entry_number(entries: [miso_code.protocol.chats.Entry], processes: [TurnProcess]) -> u64 {
+    let last: u64 = 0
+    for e in entries {
+        // The harness chooses the names of the other items.
+        if e.block is .Prompt(_) | .Steer(_) | .Status(_) { last = std.num.max(last, entry_number(e.id)) }
+    }
+    // A rewind can remove a turn while its program is still closing.
+    for p in processes { last = std.num.max(last, entry_number(p.turn)) }
+    last
 }
 
 /// The queue depends on the open turn. Subagents can also continue in a background program.
@@ -19,30 +34,29 @@ priv fn restore_chat(move stored: StoredChat, now: u64) -> RestoredChat {
         chat, session, should_fork_session, session_position, past_sessions, entries, queue
         processes, background_process, subagents, failure
     } = move stored
-    let conversation = miso_code.protocol.chats.Conversation { id: chat.id.clone(), entries: move entries }
+    let conversation = miso_code.protocol.chats.Conversation {
+        id: chat.id.clone(), last_entry_number: last_entry_number(entries.view_of(), processes.view_of())
+        entries: move entries
+    }
     let was_working = chat.status is .Working
-    let open_turn = if was_working && conversation.turn_start() is .Some(i) {
-        conversation.entries[i].id.clone()
-    } else { "" }
-    // Without a name nothing was started, and only the open turn still has to be.
-    processes.retain { r => r.resume_count < MAX_RESUMES && (!r.process_name.is_empty() || r.turn == open_turn) }
+    if was_working { conversation.phase = .Working }
+    let candidate = open_turn_start(conversation)
+    // A turn the agent began by itself has no prompt to send again.
+    processes.retain { r =>
+        r.resume_count < MAX_RESUMES && (!r.process_name.is_empty() || candidate is .Some(i)
+            && conversation.entries[i].id == r.turn && conversation.entries[i].block is .Prompt(_))
+    }
     for r in mut processes { r.resume_count += 1 }
-    let current = processes.find_index({ r => r.turn == open_turn })
-    let can_continue = !open_turn.is_empty() && current is .Some(_)
-    let should_start = can_continue && current is .Some(i) && processes[i].process_name.is_empty()
+    let can_continue = candidate is .Some(i) && !conversation.entries[i].id.is_empty()
+        && processes.any({ r => r.turn == conversation.entries[i].id })
     conversation.queue = if can_continue { move queue } else { queue.after_restart() }
     if can_continue {
-        conversation.phase = .Working
-        conversation.apply_event(.ReadingFolder(false), now)
-        conversation.apply_event(.WaitingFor(""), now)
+        conversation.clear_turn_wait()
     } else if was_working {
-        conversation.phase = .Working
         conversation.apply_event(.Failed(INTERRUPTED_TEXT), now)
-        chat.status = .Failed
-    } else if chat.status is .Failed {
-        if failure is .Some(phase) { conversation.phase = phase.clone() } else { chat.status = .Idle }
+    } else if chat.status is .Failed && failure is .Some(phase) {
+        conversation.phase = phase.clone()
     }
-    chat.waits_for_answer = conversation.waits_for_answer()
     // A resumed turn already follows the background work of its program.
     if background_process is .Some(p) && processes.any({ r => r.process_name == p.process_name }) {
         background_process = .None
@@ -51,25 +65,40 @@ priv fn restore_chat(move stored: StoredChat, now: u64) -> RestoredChat {
     if !has_program { chat.background_tasks.clear() }
     let subagents = load_subagents(chat.id, move subagents, has_program, now)
     let should_save = was_working || !processes.is_empty()
-    let record = ChatRecord {
-        chat, session, should_fork_session, session_position, past_sessions
-        conversation, processes, background_process, subagents
+    let miso_code.protocol.chats.Chat {
+        id, harness, folder, project, title, model, effort, speed, changed_at, is_unread
+        background_tasks, mcp_servers, ..
+    } = move chat
+    let chat = ChatDetails {
+        id, harness, folder, project, title, model, effort, speed, changed_at, is_unread, background_tasks, mcp_servers
     }
-    RestoredChat { record, open_turn, should_start, should_save }
+    let session_start: SessionStart = if session.is_empty() { .New }
+        else if should_fork_session { .Fork(.{ session, position: session_position }) }
+        else { .Continue(session) }
+    let record = ChatRecord {
+        chat, session_start, past_sessions, conversation, processes, background_process, subagents
+    }
+    RestoredChat { record, should_save }
 }
 
 /// Reconnect to existing programs before starting a turn whose program never began.
 pub fn Chats.load(mut b: Chats, move kept: Vec<StoredChat>, now: u64) {
     for stored in move kept {
-        let RestoredChat { record, open_turn, should_start, should_save } = restore_chat(move stored, now)
+        let RestoredChat { record, should_save } = restore_chat(move stored, now)
         let id = record.chat.id.clone()
         let harness = record.chat.harness
         if should_save { b.mark_unsaved(id) }
+        let open = open_turn_start(record.conversation)
+        let restart: Option<str> = .None
         for process in record.processes {
-            if process.process_name.is_empty() { continue }
+            let is_open = open is .Some(i) && record.conversation.entries[i].id == process.turn
+            if process.process_name.is_empty() {
+                if is_open { restart = .Some(process.turn.clone()) }
+                continue
+            }
             b.commands.push(.Resume {
                 chat: id.clone(), turn: process.turn.clone(), harness, folder: record.chat.folder.clone()
-                process: process.clone(), is_over: process.turn != open_turn
+                process: process.clone(), is_over: !is_open
             })
         }
         if record.background_process is .Some(p) {
@@ -78,6 +107,6 @@ pub fn Chats.load(mut b: Chats, move kept: Vec<StoredChat>, now: u64) {
             })
         }
         b.records.push(move record)
-        if should_start { b.restart_turn(id, open_turn) }
+        if restart is .Some(turn) { b.restart_turn(id, turn) }
     }
 }

@@ -1,10 +1,12 @@
 /// Route the first key and the `g` prefix to a motion, operator or mode command.
 namespace editor.vim
 
-fn State.press_first(mut s: State, b: text.Buffer, ctx: EditorContext, mut m: Globals, key: Key, mut step: KeyResult) {
-    let operator = s.pending.operator
-    let visual = s.mode.is_visual()
-    let waits = operator != .None
+fn State.press_first(
+    mut s: State, b: text.Buffer, ctx: EditorContext, mut m: Globals, press: KeyPress, mut step: KeyResult
+) {
+    let key = press.key()
+    let visual = s.mode().is_visual()
+    let waits = s.pending.action is .Motion(_)
     // What starts something longer.
     let wait: Option<PendingKey> = match key {
         .Char('g') => .Some(.G)
@@ -24,42 +26,35 @@ fn State.press_first(mut s: State, b: text.Buffer, ctx: EditorContext, mut m: Gl
         .Char('q') if !waits && m.recording is .None => .Some(.Record)
         _ => .None
     }
-    if wait is .Some(w) {
-        s.pending.next_key = w
-        return
-    }
-    if waits {
+    if wait is .Some(w) { return s.pending.wait_for(w) }
+    if s.pending.action is .Motion(motion) {
+        let operator = motion.op
         if key == .Char('v') || key == .Char('V') || key == .Ctrl('v') {
-            s.pending.force = .Some(if key == .Char('v') {
+            let mode: Mode = if key == .Char('v') {
                 .Visual
             } else if key == .Char('V') {
                 .VisualLine
             } else {
                 .VisualBlock
-            })
+            }
+            s.pending.action = .Motion(PendingMotion { force: .Some(mode), ..motion })
             return
         }
-        if key == .Char('s') && s.pending.force is .None {
-            if operator == .Surround { return s.surround_line(b, ctx) }
+        let separate = key == .Char('S') && m.has_surround
+        if motion.force is .None && (key == .Char('s') || separate) {
+            if operator is .Surround { apart } && (!separate || apart) {
+                return s.surround_line(b, ctx, apart, mut step)
+            }
             if operator == .Yank {
-                s.pending.operator = .Surround
+                s.pending.action = .Motion(PendingMotion { op: .Surround { apart: separate }, ..motion })
                 return
             }
-            if operator == .Delete || operator == .Change {
-                s.pending.next_key = .Unwrap { changes: operator == .Change }
-                return
-            }
-        }
-        if key == .Char('S') && s.pending.force is .None && m.has_surround {
-            if operator == .Surround && s.pending.apart { return s.surround_line(b, ctx) }
-            if operator == .Yank {
-                s.pending.operator = .Surround
-                s.pending.apart = true
-                return
+            if !separate && (operator == .Delete || operator == .Change) {
+                return s.pending.await_surround(.Unwrap { changes: operator == .Change })
             }
         }
         if key == .Char('_') || op_of(key) == .Some(operator) || g_op_of(key) == .Some(operator) {
-            if s.pending.force is .None { return s.operate_lines(b, ctx, mut m, mut step) }
+            if motion.force is .None { return s.operate_lines(b, ctx, mut m, operator, mut step) }
             return s.move_carets(b, ctx, mut m, mut step) { s, c, a =>
                 s.motion(b, ctx, c, .Char('_'), a) ?? MotionResult.none(c.offset)
             }
@@ -100,13 +95,10 @@ fn State.press_first(mut s: State, b: text.Buffer, ctx: EditorContext, mut m: Gl
     }
     if op_of(key) is .Some(op) {
         if visual { return s.operate_selected(b, ctx, mut m, op, false, mut step) }
-        s.pending.operator = op
-        s.pending.before = s.pending.count
-        s.pending.count = 0
-        return
+        return s.pending.start_operator(op)
     }
     if s.press_view(b, ctx, mut m, key, mut step) { return }
-    if visual { s.press_visual(b, ctx, mut m, key, mut step) } else { s.press_normal(b, ctx, mut m, key, mut step) }
+    if visual { s.press_visual(b, ctx, mut m, key, mut step) } else { s.press_normal(b, ctx, mut m, press, mut step) }
 }
 priv fn op_of(key: Key) -> Option<Operator> {
     match key {
@@ -122,9 +114,10 @@ priv fn g_op_of(key: Key) -> Option<Operator> {
 }
 
 /// `dd` and the like.
-fn State.operate_lines(mut s: State, b: text.Buffer, ctx: EditorContext, mut m: Globals, mut step: KeyResult) {
+fn State.operate_lines(
+    mut s: State, b: text.Buffer, ctx: EditorContext, mut m: Globals, op: Operator, mut step: KeyResult
+) {
     let n = s.pending.n()
-    let op = s.pending.operator
     let last = b.line_count() - 1
     let all: Vec<Vec<OperatorRange>> = []
     for c in s.cursors {
@@ -141,8 +134,8 @@ fn State.operate_lines(mut s: State, b: text.Buffer, ctx: EditorContext, mut m: 
 }
 
 fn State.press_g(mut s: State, b: text.Buffer, ctx: EditorContext, mut m: Globals, key: Key, mut step: KeyResult) {
-    let operator = s.pending.operator
-    let visual = s.mode.is_visual()
+    let operator = s.pending.operator()
+    let visual = s.mode().is_visual()
     if g_motion(b, s.cursors[0], key, MotionArgs { count: .None, operator: .None, visual }) is .Some(_) {
         return s.move_carets(b, ctx, mut m, mut step) { _, c, a =>
             g_motion(b, c, key, a) ?? MotionResult.none(c.offset)
@@ -157,12 +150,9 @@ fn State.press_g(mut s: State, b: text.Buffer, ctx: EditorContext, mut m: Global
     }
     if g_op_of(key) is .Some(op) {
         if visual { return s.operate_selected(b, ctx, mut m, op, false, mut step) }
-        if operator == op { return s.operate_lines(b, ctx, mut m, mut step) }
+        if operator == .Some(op) { return s.operate_lines(b, ctx, mut m, op, mut step) }
         if operator != .None { return step.has_failed = true }
-        s.pending.operator = op
-        s.pending.before = s.pending.count
-        s.pending.count = 0
-        return
+        return s.pending.start_operator(op)
     }
     if (key == .Char('j') || key == .Char('k') || key == .Down || key == .Up) && operator == .None {
         let n = s.pending.n().to_i64()
@@ -173,15 +163,14 @@ fn State.press_g(mut s: State, b: text.Buffer, ctx: EditorContext, mut m: Global
     match key {
         .Char('d') | .Char('D') if !visual => s.ask_name(mut m, mut step)
         .Char('S') if visual && m.has_surround => {
-            s.pending.apart = true
-            s.operate_selected(b, ctx, mut m, .Surround, false, mut step)
+            s.operate_selected(b, ctx, mut m, .Surround { apart: true }, false, mut step)
         }
         .Char('J') => s.join_lines(b, ctx, mut m, false, mut step)
         .Char('p') | .Char('P') if !visual => s.put_register(b, ctx, mut m, key == .Char('p'), true, mut step)
         .Char('v') => {
             let .Some((mode, c)) = s.last_visual else { return step.has_failed = true }
             if visual { s.leave_visual(b) }
-            s.mode = mode
+            s.set_command_mode(mode)
             s.cursors = [c]
             s.main = 0
             s.clamp_carets(b)
@@ -198,7 +187,7 @@ fn State.press_g(mut s: State, b: text.Buffer, ctx: EditorContext, mut m: Global
             s.main = 0
             // The period types where the caret is.
             s.command_keys = [.Char('i')]
-            s.start_typing(mut m)
+            s.start_insert(mut m)
         }
         .Char(';') | .Char(',') if !visual => {
             let n = s.pending.n()
@@ -233,7 +222,7 @@ fn State.ask_name(mut s: State, mut m: Globals, mut step: KeyResult) {
 }
 
 /// Starts typing where the carets are.
-fn State.start_typing(mut s: State, mut m: Globals) {
-    s.begin_typing(.Insert, s.pending.n())
+fn State.start_insert(mut s: State, mut m: Globals, insert: InsertState = InsertState {}) {
+    s.begin_typing(.Insert(insert), s.pending.n())
     s.finish_command(mut m, true)
 }

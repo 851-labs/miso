@@ -2,25 +2,22 @@
 namespace editor.vim
 
 /// The text, the editor around it and what all files share, for as long as a key takes.
-fn State.press(mut s: State, b: text.Buffer, ctx: EditorContext, mut m: Globals, key: Key) -> KeyResult {
+fn State.press(mut s: State, b: text.Buffer, ctx: EditorContext, mut m: Globals, press: KeyPress) -> KeyResult {
     let step = KeyResult {}
-    s.is_played = std.mem.replace(mut s.is_next_played, false)
-    if !s.is_played && m.recording is .Some(_) { m.record(key) }
-    match s.mode {
-        .Insert => s.press_insert(b, ctx, mut m, key, mut step)
-        .Replace => s.press_replace(b, mut m, key, mut step)
-        .Normal | .Visual | .VisualLine | .VisualBlock => s.press_command(b, ctx, mut m, key, mut step)
+    if press is .Direct(key) && m.recording is .Some(_) { m.record(key) }
+    if move s.take_typing() is .Some((t, mode)) {
+        s.press_typing(b, ctx, mut m, press.key(), t, move mode, mut step)
+    } else {
+        s.press_command(b, ctx, mut m, press, mut step)
     }
     if step.has_failed {
         s.queue.clear()
         s.is_dot_repeat = false
-        s.is_repeating_insert = false
-        s.insert_count = 1
-        s.command_line = .None
-        s.substitute_prompt = .None
-        if !s.mode.types() {
+        s.command_line = CommandLine {}
+        if s.input is .Command { .. } {
             s.pending = Pending {}
             s.command_keys.clear()
+            s.resume_insert()
         }
     }
     move step
@@ -34,20 +31,25 @@ priv fn Globals.record(mut m: Globals, key: Key) {
 /// The command is over. What changed the text is what the period does again.
 fn State.finish_command(mut s: State, mut m: Globals, change: bool) {
     let p = std.mem.replace(mut s.pending, Pending {})
-    if change && !s.is_repeating_insert {
+    if change {
         s.count = p.times() ?? 0
         s.register = p.register
     }
-    if s.mode.types() { return }
-    if change { s.save_dot_repeat(mut m) } else if !s.is_repeating_insert {
+    if s.input is .Typing(_, _) { return }
+    if change { s.save_dot_repeat(mut m) } else {
         s.command_keys.clear()
         s.repeat_selection = .None
     }
-    if s.is_insert_normal && s.mode == .Normal {
-        s.is_insert_normal = false
-        s.begin_typing(.Insert, 1)
+    s.resume_insert()
+}
+fn State.resume_insert(mut s: State) {
+    if s.input is .Command { mode: .Normal, resume_insert: true } {
+        // The period repeats a new, uncounted `i` from here.
+        s.count = 0
+        s.register = 0
+        s.repeat_selection = .None
         s.command_keys = [.Char('i')]
-        s.typed_from = 1
+        s.begin_typing(.Insert(InsertState {}), 1)
     }
 }
 /// Keeps the command for the period, unless the period did it.
@@ -57,56 +59,66 @@ fn State.save_dot_repeat(mut s: State, mut m: Globals) {
     if std.mem.replace(mut s.is_dot_repeat, false) { return }
     m.dot_repeat = .Some(DotRepeat { keys: move keys, count: s.count, register: s.register, selection: over })
 }
-fn State.begin_typing(mut s: State, mode: Mode, times: u64) {
-    s.mode = mode
-    s.insert_count = times
-    s.typed_from = s.command_keys.len()
-    s.typed_at = .None
-    s.is_auto_indented = false
-    s.replaced_text.clear()
+fn State.begin_typing(mut s: State, move mode: TypingMode, times: u64) {
+    s.input = .Typing(Typing { from: s.command_keys.len(), pass: .First(times) }, move mode)
     for c in mut s.cursors { c.goal_column = .None }
 }
 
 priv fn State.press_command(
-    mut s: State, b: text.Buffer, ctx: EditorContext, mut m: Globals, key: Key, mut step: KeyResult
+    mut s: State, b: text.Buffer, ctx: EditorContext, mut m: Globals, press: KeyPress, mut step: KeyResult
 ) {
-    if s.substitute_prompt is .Some(_) { return s.press_substitute_prompt(b, mut m, key, mut step) }
-    if s.command_line is .Some(_) { return s.press_command_line(b, ctx, mut m, key, mut step) }
-    let next = s.pending.next_key
-    let key: Key = if key == .Ctrl('[') || key == .Ctrl('c') { .Escape } else { key }
-    if key == .Escape {
+    let key = press.key()
+    match s.command_line.prompt {
+        .Line(_) => return s.press_command_line(b, ctx, mut m, key, mut step)
+        .Confirm(_) => return s.press_substitute_prompt(mut m, key, mut step)
+        .Closed => {}
+    }
+    if key == .Escape || key == .Ctrl('[') || key == .Ctrl('c') {
         let waits = !s.pending.shown.is_empty()
         s.pending = Pending {}
         s.command_keys.clear()
         if waits { return }
-        if s.mode.is_visual() { s.leave_visual(b) } else if s.cursors.len() > 1 {
+        if s.mode().is_visual() { s.leave_visual(b) } else if s.cursors.len() > 1 {
             s.cursors = [s.cursors[s.main]]
             s.main = 0
         }
         return s.finish_command(mut m, false)
     }
     s.pending.shown.push(key.shown())
-    if next == .Register {
+    let next: Option<PendingKey> = match s.pending.action {
+        .Key(k) => .Some(k), .Motion(motion) => .Some(motion.next)
+        .Unwrap { .. } | .Around(_) | .Tag(_) => .None
+    }
+    if next == .Some(.Register) {
         let .Char(c) = key else { return step.has_failed = true }
         if !is_register(c) { return step.has_failed = true }
         s.pending.register = c
-        s.pending.next_key = .None
+        s.pending.wait_for(.None)
         return
     }
-    if next == .None {
+    if next == .Some(.None) {
         if key is .Char(c) && c >= '0' && c <= '9' && (c != '0' || s.pending.count > 0) {
             s.pending.count = std.num.min(s.pending.count * 10 + (c - '0').to_u64(), MAX_COUNT)
             return
         }
         if key == .Char('"') {
-            s.pending.next_key = .Register
+            s.pending.wait_for(.Register)
             return
         }
     }
-    if !s.is_repeating_insert { s.command_keys.push(key) }
-    s.pending.next_key = .None
+    s.command_keys.push(key)
+    let next = match move std.mem.replace(mut s.pending.action, .Key(.None)) {
+        .Key(k) => k
+        .Motion(motion) => {
+            s.pending.action = .Motion(PendingMotion { next: .None, ..motion })
+            motion.next
+        }
+        .Unwrap { changes } => return s.press_unwrap(b, ctx, mut m, key, changes, mut step)
+        .Around(targets) => return s.press_around(b, ctx, mut m, key, move targets, mut step)
+        .Tag(targets) => return s.press_tag(b, ctx, mut m, key, move targets, mut step)
+    }
     match next {
-        .None => s.press_first(b, ctx, mut m, key, mut step)
+        .None => s.press_first(b, ctx, mut m, press, mut step)
         .G => s.press_g(b, ctx, mut m, key, mut step)
         .Z => s.press_z(mut m, key, mut step)
         .Find { forward, till } => {
@@ -160,9 +172,7 @@ priv fn State.press_command(
             step.effects.push(.RequestApp(.Close { save: key == .Char('Z'), force: key == .Char('Q') }))
             s.finish_command(mut m, false)
         }
-        .Unwrap { changes } => s.press_unwrap(b, ctx, mut m, key, changes, mut step)
-        .Around => s.press_around(b, ctx, mut m, key, mut step)
-        .Register | .Typed => step.has_failed = true
+        .Register => step.has_failed = true
     }
 }
 priv fn typed_letter(key: Key) -> Option<u32> {

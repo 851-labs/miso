@@ -16,10 +16,10 @@ pub struct Session {
     priv incremental_match: Option<text.Match> = .None
     priv highlighted_lines: Option<HighlightedLines> = .None
     priv app_requests: Vec<AppRequest> = []
-    /// The first of these keys needs the clipboard, which is being read. The others came after it.
-    priv keys_after_clipboard: Vec<Key> = []
-    priv has_clipboard: bool = false
+    priv clipboard_wait: Option<ClipboardWait> = .None
 }
+/// The first key needs the clipboard. Only direct input can arrive while playback waits.
+priv struct ClipboardWait { first: KeyPress, later: Vec<Key> = [] }
 /// For which lines the matches of which pattern are highlighted.
 priv struct HighlightedLines { pattern: str, ignores_case: bool, first: u64, last: u64 }
 pub fn Session.new() -> Session { Session {} }
@@ -31,7 +31,7 @@ pub fn Session.take_app_requests(mut v: Session) -> Vec<AppRequest> { std.mem.ta
 pub fn Session.detach(v: Session, mut e: editor.State) {
     e.set_modal_input(.None)
     e.end_group()
-    if v.vim.mode.is_visual() { e.put_carets([text.Caret.at(v.vim.cursors[v.vim.main].offset)], 0, .None) }
+    if v.vim.mode().is_visual() { e.put_carets([text.Caret.at(v.vim.cursors[v.vim.main].offset)], 0, .None) }
 }
 
 /// So many keys can come from one, as from a macro that plays itself.
@@ -48,7 +48,7 @@ pub fn Session.on(
         v.show_incremental_search(mut e, m, cmds.now())
         return .Nothing
     }
-    let types = v.vim.mode.types()
+    let types = v.vim.mode().types()
     let keys: Vec<Key> = []
     if msg is .Text(words) { keys = keys_of(words) }
     if msg is .Key(key, mods) && !mods.cmd {
@@ -64,34 +64,33 @@ pub fn Session.on(
     }
     // What the input method had is typed now, or was given up.
     e.cancel_composition()
-    v.press_all(mut e, mut m, keys, mut cmds)
+    v.press_all(mut e, mut m, .None, keys, mut cmds)
 }
 /// The clipboard was read, so the keys that waited for it go on.
 fn Session.hear_clipboard(
     mut v: Session, mut e: editor.State, mut m: Globals, words: str, mut cmds: ui.Cmds<editor.Msg>
 ) -> editor.Out {
     m.set_clipboard(words)
-    let keys = std.mem.take(mut v.keys_after_clipboard)
-    if keys.is_empty() { return .Nothing }
-    v.has_clipboard = true
-    let out = v.press_all(mut e, mut m, keys, mut cmds)
-    v.has_clipboard = false
-    out
+    let wait = std.mem.take(mut v.clipboard_wait) ?? return .Nothing
+    v.press_all(mut e, mut m, .Some(wait.first), wait.later, mut cmds)
 }
 priv fn Session.press_all(
-    mut v: Session, mut e: editor.State, mut m: Globals, keys: Vec<Key>, mut cmds: ui.Cmds<editor.Msg>
+    mut v: Session, mut e: editor.State, mut m: Globals, resumed: Option<KeyPress>, keys: Vec<Key>
+    mut cmds: ui.Cmds<editor.Msg>
 ) -> editor.Out {
     let _ = v.sync_edits(mut e)
     v.edited = false
     v.message = ""
-    let was = v.vim.mode
+    let was = v.vim.mode()
+    if resumed is .Some(first) { v.press(mut e, mut m, first, true, mut cmds) }
     for k in keys {
-        if v.keys_after_clipboard.is_empty() {
-            v.press(mut e, mut m, k, mut cmds)
-        } else { v.keys_after_clipboard.push(k) }
+        if move std.mem.take(mut v.clipboard_wait) is .Some(wait) {
+            wait.later.push(k)
+            v.clipboard_wait = .Some(move wait)
+        } else { v.press(mut e, mut m, .Direct(k), false, mut cmds) }
     }
     v.show_incremental_search(mut e, m, cmds.now())
-    if v.vim.mode != was { cmds.announce(v.vim.mode.spoken()) }
+    if v.vim.mode() != was { cmds.announce(v.vim.mode().spoken()) }
     if !v.message.is_empty() { cmds.announce(v.message) }
     if v.edited { .Edited } else { .Nothing }
 }
@@ -99,14 +98,14 @@ priv fn Session.press_all(
 /// Catches up with what was done to the editor by something else, such as the pointer or a menu.
 pub fn Session.sync(mut v: Session, mut e: editor.State, m: Globals) {
     // A shorter line can leave a caret that didn't move after its last letter.
-    let edited = v.sync_edits(mut e)
-    if edited || !e.is_modal() || e.carets() != v.last_carets {
+    let edits = v.sync_edits(mut e)
+    if !edits.is_empty() || !e.is_modal() || e.carets() != v.last_carets {
         e.end_group()
-        v.vim.set_carets(e.buffer, e.carets(), e.main_caret())
-        v.replaces_selection = v.vim.mode.types()
+        v.vim.set_carets(e.buffer, e.carets(), e.main_caret(), edits)
+        v.replaces_selection = v.vim.mode().types()
         v.scroll_before_search = .None
         v.incremental_match = .None
-        v.keys_after_clipboard.clear()
+        v.clipboard_wait = .None
         v.show(mut e)
     }
     v.highlight_matches(mut e, m)
@@ -163,21 +162,21 @@ priv fn Session.highlight_matches(mut v: Session, mut e: editor.State, m: Global
     v.highlighted_lines = .Some(HighlightedLines { pattern: move words, ignores_case: m.ignores_case, first, last })
 }
 /// Moves the remembered places along with what changed.
-priv fn Session.sync_edits(mut v: Session, mut e: editor.State) -> bool {
+priv fn Session.sync_edits(mut v: Session, mut e: editor.State) -> Vec<text.LineEdit> {
     let news = e.take_edits()
-    if news.is_empty() { return false }
+    if news.is_empty() { return move news }
     v.edited = true
     v.highlighted_lines = .None
     v.vim.track_edits(e.buffer, news)
     // More keys can have come since the jump.
     let shift = text.PositionMap.of(news)
     for o in mut v.app_requests { if o is .Jumped(at) { o = .Jumped(shift.map(e.buffer, at)) } }
-    true
+    move news
 }
 
 /// Shows Vim's carets and selections in the editor.
 priv fn Session.show(mut v: Session, mut e: editor.State) {
-    let mode = v.vim.mode
+    let mode = v.vim.mode()
     let look: editor.CaretLook = match mode {
         .Insert => .Bar
         .Replace => .Underline
@@ -214,23 +213,25 @@ priv fn context_of(e: editor.State) -> EditorContext {
 
 /// Presses a key, and then those that it plays.
 priv fn Session.press(
-    mut v: Session, mut e: editor.State, mut m: Globals, key: Key, mut cmds: ui.Cmds<editor.Msg>
+    mut v: Session, mut e: editor.State, mut m: Globals, first: KeyPress, resumed: bool, mut cmds: ui.Cmds<editor.Msg>
 ) {
-    let next: Option<Key> = .Some(key)
+    let next: Option<KeyPress> = .Some(first)
     let count: u64 = 0
-    while next is .Some(k) {
+    while next is .Some(press) {
         count += 1
         if count > MAX_KEYS_PER_PRESS {
             v.vim.stop_macro()
             v.message = "Stopped after $MAX_KEYS_PER_PRESS keys"
         }
         e.begin_group()
-        if !std.mem.replace(mut v.has_clipboard, false) && v.vim.needs_clipboard(k) {
-            v.keys_after_clipboard.push(k)
+        if (!resumed || count > 1) && v.vim.needs_clipboard(press.key()) {
+            v.clipboard_wait = .Some(ClipboardWait { first: press })
             return cmds.read_clipboard(.Clipboard)
         }
         let here = [c.offset for c in v.vim.cursors]
-        let step = v.vim.press(e.buffer, context_of(e), mut m, k)
+        let step = v.vim.press(e.buffer, context_of(e), mut m, press)
+        // A selection made by the Control-O command doesn't belong to the interrupted insertion.
+        if v.vim.resumes_insert() { v.replaces_selection = false }
         let KeyResult { edits, effects: acts, from, .. } = move step
         if !edits.is_empty() { e.edit_from(move edits, if from.is_empty() { here } else { from }) }
         let _ = v.sync_edits(mut e)
@@ -270,7 +271,10 @@ priv fn Session.run_effect(mut v: Session, mut e: editor.State, move act: Effect
             v.pull_carets(e)
         }
         .Fold(what) => {
-            if v.vim.mode.is_visual() { v.vim.leave_visual(e.buffer) }
+            if v.vim.mode().is_visual() {
+                v.vim.leave_visual(e.buffer)
+                v.vim.resume_insert()
+            }
             v.push_carets(mut e)
             match what {
                 .Open => e.fold_here(true)
@@ -292,6 +296,7 @@ priv fn Session.step_back(mut v: Session, mut e: editor.State, again: bool) {
         v.message = if again { "Nothing to redo" } else { "Nothing to undo" }
         return
     }
+    v.replaces_selection = false
     let _ = v.sync_edits(mut e)
     v.vim.on_undo(e.buffer, back.lines, again, back.line, back.col)
 }
@@ -354,20 +359,22 @@ priv fn Mode.spoken(m: Mode) -> str {
 /// What the line under the text says: the mode, a macro that is being recorded or a message, and at the end
 /// the keys of a command that isn't whole yet and where the caret is.
 pub fn Session.status(v: Session, m: Globals, e: editor.State) -> Vec<kit.bars.StatusItem> {
-    let name = match v.vim.mode {
+    let name = match v.vim.mode() {
         .Normal => "NORMAL", .Insert => "INSERT", .Replace => "REPLACE", .Visual => "VISUAL"
         .VisualLine => "V-LINE", .VisualBlock => "V-BLOCK"
     }
-    if v.vim.command_line is .Some(l) {
-        let name = "${if l.is_search() { "Search" } else { "Command" }}: ${l.text}"
-        return [kit.bars.StatusItem { id: "line", text: l.shown(), is_button: false, tone: .Accent, label: name }]
-    }
-    if v.vim.substitute_prompt is .Some(_) {
-        return [kit.bars.StatusItem { id: "line", text: v.vim.question(), is_button: false, tone: .Accent }]
+    let l: view CommandLine = v.vim.command_line
+    match l.prompt {
+        .Line(kind) => {
+            let name = "${if kind == ':' { "Command" } else { "Search" }}: ${l.text}"
+            return [kit.bars.StatusItem { id: "line", text: l.shown(kind), is_button: false, tone: .Accent, label: name }]
+        }
+        .Confirm(d) => return [kit.bars.StatusItem { id: "line", text: d.question(), is_button: false, tone: .Accent }]
+        .Closed => {}
     }
     let out: Vec<kit.bars.StatusItem> = [kit.bars.StatusItem {
-        id: "mode", text: name, label: v.vim.mode.spoken(), is_button: false, priority: 3
-        tone: if v.vim.mode == .Normal { .Neutral } else { .Accent }
+        id: "mode", text: name, label: v.vim.mode().spoken(), is_button: false, priority: 3
+        tone: if v.vim.mode() == .Normal { .Neutral } else { .Accent }
     }]
     if m.is_recording() is .Some(c) {
         let text = "Recording @${std.text.from_scalar(c)}"

@@ -19,8 +19,7 @@ priv const FAILED_DOWNLOAD_SHARE: f32 = 0.6
 pub struct AppUpdater {
     /// When the person asked.
     priv started_ms: Option<u64> = .None
-    /// What it said last.
-    priv last: Option<updates.UpdateStatus> = .None
+    priv last_step: Option<updates.UpdateStep> = .None
     /// How many runs came to their end.
     priv finished_runs: u64 = 0
 }
@@ -29,7 +28,7 @@ pub fn AppUpdater.is_busy(a: AppUpdater) -> bool { a.started_ms is .Some(_) }
 /// The person closed the card. The next run is the same one, from its beginning.
 pub fn AppUpdater.cancel(mut a: AppUpdater) {
     a.started_ms = .None
-    a.last = .None
+    a.last_step = .None
 }
 
 /// Takes the requests of the window and says what is new since the last call.
@@ -40,23 +39,26 @@ pub fn AppUpdater.advance(mut a: AppUpdater, requests: Vec<updates.Request>, now
     }
     let runs = UpdateRun.values()
     let run = runs[a.finished_runs % runs.len()]
-    let status = run.status_after(now_ms.saturating_sub(a.started_ms ?? return .None))
-    if a.last == .Some(status) { return .None }
-    a.last = .Some(status)
-    let was_requested = !(status is .Working(_))
-    if was_requested {
-        a.cancel()
-        a.finished_runs += 1
+    let response = run.response_after(now_ms.saturating_sub(a.started_ms ?? return .None))
+    match response {
+        .Working(step) => {
+            if a.last_step == .Some(step) { return .None }
+            a.last_step = .Some(step)
+        }
+        .Finished { .. } => {
+            a.cancel()
+            a.finished_runs += 1
+        }
     }
-    .Some(updates.Response { status, was_requested })
+    .Some(response)
 }
-priv fn UpdateRun.status_after(run: UpdateRun, ms: u64) -> updates.UpdateStatus {
+priv fn UpdateRun.response_after(run: UpdateRun, ms: u64) -> updates.Response {
     if ms < CHECK_MS { return .Working(.Checking) }
-    if run is .UpToDate { return .UpToDate }
-    if run is .CheckFails { return .Failed(.Unreachable) }
+    if run is .UpToDate { return .Finished { result: .UpToDate, was_requested: true } }
+    if run is .CheckFails { return .Finished { result: .Failed(.Unreachable), was_requested: true } }
     let loading_ms = ms - CHECK_MS
     if run is .DownloadFails && loading_ms.to_f32() >= DOWNLOAD_MS.to_f32() * FAILED_DOWNLOAD_SHARE {
-        return .Failed(.DownloadFailed)
+        return .Finished { result: .Failed(.DownloadFailed), was_requested: true }
     }
     if loading_ms <= DOWNLOAD_MS {
         // Slow at first, as connections are.
@@ -66,22 +68,23 @@ priv fn UpdateRun.status_after(run: UpdateRun, ms: u64) -> updates.UpdateStatus 
             version: SAMPLE_UPDATE, received_bytes, total_bytes: SAMPLE_UPDATE_BYTES
         }))
     }
-    if loading_ms < DOWNLOAD_MS + VERIFY_MS { .Working(.Verifying(SAMPLE_UPDATE)) } else { .Ready(SAMPLE_UPDATE) }
+    if loading_ms < DOWNLOAD_MS + VERIFY_MS { return .Working(.Verifying(SAMPLE_UPDATE)) }
+    .Finished { result: .Ready(SAMPLE_UPDATE), was_requested: true }
 }
 
 /// What a run says from its start to its end, and how much of the download it got.
-priv fn play(mut a: AppUpdater, start_ms: u64) -> (Vec<updates.UpdateStatus>, u64) {
-    let heard: Vec<updates.UpdateStatus> = []
+priv fn play(mut a: AppUpdater, start_ms: u64) -> (Vec<updates.Response>, u64) {
+    let heard: Vec<updates.Response> = []
     let percent: u64 = 0
     let requests: Vec<updates.Request> = [.CheckNow]
     for i in 0..200 {
         let response = a.advance(requests, start_ms + i * PROGRESS_INTERVAL_MS) ?? continue
         requests = []
-        if response.status is .Working(.Downloading(d)) {
+        if response is .Working(.Downloading(d)) {
             assert (d.fraction() * 100.0).to_u64() >= percent
             percent = (d.fraction() * 100.0).to_u64()
-        } else { heard.push(response.status) }
-        if response.was_requested { return (heard, percent) }
+        } else { heard.push(response) }
+        if response is .Finished { .. } { return (heard, percent) }
     }
     (heard, percent)
 }
@@ -91,18 +94,26 @@ test "the made-up checks end in turn: ready, up to date, and a failure in the do
     for round in 0..2 {
         let start_ms = 1_000 + round * 100_000
         let (ready, all) = play(mut a, start_ms)
-        assert ready == [.Working(.Checking), .Working(.Verifying(SAMPLE_UPDATE)), .Ready(SAMPLE_UPDATE)] && all == 100
+        assert ready == [
+            .Working(.Checking), .Working(.Verifying(SAMPLE_UPDATE))
+            .Finished { result: .Ready(SAMPLE_UPDATE), was_requested: true }
+        ] && all == 100
         assert !a.is_busy() && a.advance([], start_ms + 20_000) is .None
-        assert play(mut a, start_ms + 21_000) == ([.Working(.Checking), .UpToDate], 0)
+        assert play(mut a, start_ms + 21_000) == (
+            [.Working(.Checking), .Finished { result: .UpToDate, was_requested: true }], 0
+        )
         let (failed, part) = play(mut a, start_ms + 41_000)
-        assert failed == [.Working(.Checking), .Failed(.DownloadFailed)] && part > 20 && part < 80
-        assert play(mut a, start_ms + 61_000) == ([.Working(.Checking), .Failed(.Unreachable)], 0)
+        assert failed == [.Working(.Checking), .Finished { result: .Failed(.DownloadFailed), was_requested: true }]
+        assert part > 20 && part < 80
+        assert play(mut a, start_ms + 61_000) == (
+            [.Working(.Checking), .Finished { result: .Failed(.Unreachable), was_requested: true }], 0
+        )
     }
 }
 test "a made-up check that was canceled begins again" {
     let a = AppUpdater.new()
     for start_ms in [1_000u64, 10_000] {
-        assert a.advance([.CheckNow], start_ms) == .Some(updates.Response { status: .Working(.Checking) })
+        assert a.advance([.CheckNow], start_ms) == .Some(.Working(.Checking))
         assert a.advance([], start_ms + 3_000) is .Some(_) && a.is_busy()
         a.cancel()
         assert a.advance([], start_ms + 3_100) is .None && !a.is_busy()

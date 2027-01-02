@@ -42,13 +42,15 @@ priv const MAX_STDERR_BYTES: u64 = 16_384
 /// The folder of the program with this name. `data` is the folder of the app.
 pub fn process_folder(data: str, name: str) -> str { "$data/turns/$name" }
 
+priv linear enum ProcessOutput {
+    /// Where to start reading once the supervisor makes the file.
+    Waiting(u64)
+    Reading(LogReader)
+}
 pub linear struct AgentProcess {
     priv folder: str
     priv input_file: std.os.Fd
-    /// What it says, once its supervisor has made the file.
-    priv output: Vec<LogReader>
-    /// Where to read from once there is that file.
-    priv start_position: u64 = 0
+    priv output: ProcessOutput = .Waiting(0)
     /// The keys of everything that was said to it, also by earlier servers.
     priv sent_keys: std.Set<str>
     priv started_at_ms: u64
@@ -183,7 +185,7 @@ priv fn AgentProcess.open_input(
     }
     let now = worker.now_ms()
     AgentProcess {
-        folder: folder.clone(), input_file: move input_file, output: Vec.new_linear<LogReader>()
+        folder: folder.clone(), input_file: move input_file
         sent_keys: move sent_keys, started_at_ms: now, last_check_ms: now
     }
 }
@@ -192,7 +194,10 @@ pub fn AgentProcess.close(move h: AgentProcess) needs { std.sys.Fs } {
     let AgentProcess { input_file, output, .. } = move h
     // What was written is in the file already.
     std.sys.Fs.close(move input_file) ?? ()
-    for t in move output { LogReader.close(move t) }
+    match move output {
+        .Waiting(_) => {}
+        .Reading(reader) => LogReader.close(move reader)
+    }
 }
 /// A failed append might have stopped just before the newline. Make even a complete JSON value unreadable.
 priv const CANCEL_RECORD: str = "!\n"
@@ -235,19 +240,37 @@ pub fn AgentProcess.read(
 ) -> ReadResult needs { std.sys.Fs, std.sys.Clock } {
     // Whatever it said was there before this was.
     let has_exited = h.has_exited()
-    if h.output.len() == 0 {
-        if move (try LogReader.open("${h.folder}/out")) is .Ok(t) {
-            h.output.push_linear(move t)
-            h.output[0].position = h.start_position
-        }
-    }
-    let n = if h.output.len() > 0 { h.output[0].read(mut into) } else { 0 }
+    let n = h.output.read(h.folder, mut into)
     if n > 0 { .Data } else if has_exited { .Ended } else { .Empty }
 }
+priv fn ProcessOutput.read(
+    mut output: ProcessOutput, folder: str, mut into: std.bytes.Bytes
+) -> u64 needs { std.sys.Fs } {
+    let reader = match move output {
+        .Reading(reader) => move reader
+        .Waiting(position) => {
+            let reader = LogReader.open("$folder/out") ?? {
+                output = .Waiting(position)
+                return 0
+            }
+            reader.position = position
+            move reader
+        }
+    }
+    let n = reader.read(mut into)
+    output = .Reading(move reader)
+    n
+}
 /// Goes on reading after so many bytes of what it says.
-pub fn AgentProcess.seek(mut h: AgentProcess, position: u64) {
-    h.start_position = position
-    if h.output.len() > 0 { h.output[0].position = position }
+pub fn AgentProcess.seek(mut h: AgentProcess, position: u64) { h.output.seek(position) }
+priv fn ProcessOutput.seek(mut output: ProcessOutput, position: u64) {
+    match move output {
+        .Waiting(_) => output = .Waiting(position)
+        .Reading(reader) => {
+            reader.position = position
+            output = .Reading(move reader)
+        }
+    }
 }
 /// Whether the program is gone, as far as anybody can tell by now.
 pub fn AgentProcess.has_exited(mut h: AgentProcess) -> bool needs { std.sys.Fs, std.sys.Clock } {
@@ -260,7 +283,7 @@ pub fn AgentProcess.has_exited(mut h: AgentProcess) -> bool needs { std.sys.Fs, 
     if now - h.last_check_ms < ALIVE_CHECK_MS { return false }
     h.last_check_ms = now
     // One that is about to come up needs the lock itself.
-    if h.output.len() == 0 && now - h.started_at_ms < START_TIMEOUT_MS { return false }
+    if h.output is .Waiting(_) && now - h.started_at_ms < START_TIMEOUT_MS { return false }
     h.exit_confirmed = cancel_unclaimed_start(h.folder) is .Exited | .NeverStarted
     h.exit_confirmed
 }

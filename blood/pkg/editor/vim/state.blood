@@ -77,43 +77,84 @@ fn KeyResult.refuse(mut s: KeyResult, keys: str) {
 @derive(Copy, Eq) enum PendingKey {
     None, Register, G, Z, Find { forward: bool, till: bool }, Letter, Mark, Jump { exact: bool }
     Object { around: bool }
-    Record, Play, Bracket { forward: bool }, Typed
+    Record, Play, Bracket { forward: bool }
     /// `ZZ` and `ZQ`.
     Leave
-    /// What `ds` and `cs` take away, and what comes around a text.
-    Unwrap { changes: bool }, Around
 }
 @derive(Copy, Eq, Show) enum Operator {
-    None, Delete, Change, Yank, Right, Left, Reindent, Upper, Lower, Toggle, Comment, Surround
+    Delete, Change, Yank, Right, Left, Reindent, Upper, Lower, Toggle, Comment, Surround { apart: bool }
+}
+@derive(Copy) struct PendingMotion {
+    op: Operator
+    before: u64
+    /// `v`, `V` or Control-V between the operator and its motion.
+    force: Option<Mode> = .None
+    next: PendingKey = .None
+}
+enum PendingAction {
+    Key(PendingKey), Motion(PendingMotion)
+    /// `ds` takes the surroundings away and `cs` asks for new ones.
+    Unwrap { changes: bool }, Around(SurroundTargets), Tag(SurroundTargets)
 }
 /// The keys of a command that isn't whole yet.
 struct Pending {
-    /// The number that is being typed, and the one before the operator.
+    action: PendingAction = .Key(.None)
     count: u64 = 0
-    before: u64 = 0
     register: u32 = 0
-    operator: Operator = .None
-    /// `v`, `V` or Control-V between an operator and its motion.
-    force: Option<Mode> = .None
-    next_key: PendingKey = .None
-    /// What `ys` and `cs` go around, and the tag that is being typed for it.
-    surroundings: Vec<Surrounding> = []
-    tag: Option<str> = .None
-    /// What comes around gets lines of its own, as after `yS`.
-    apart: bool = false
-    /// These are the lines of a block, which has one caret.
-    as_one: bool = false
+    tag: str = ""
     shown: str = ""
 }
+fn Pending.start_operator(mut p: Pending, op: Operator) {
+    p.action = .Motion(PendingMotion { op, before: std.mem.replace(mut p.count, 0) })
+}
+fn Pending.wait_for(mut p: Pending, next: PendingKey) {
+    if p.action is .Motion(m) { p.action = .Motion(PendingMotion { next, ..m }) } else { p.action = .Key(next) }
+}
+fn Pending.operator(p: Pending) -> Option<Operator> {
+    if p.action is .Motion(m) { .Some(m.op) } else { .None }
+}
+fn Pending.await_surround(mut p: Pending, move action: PendingAction) {
+    p.count = p.times() ?? 0
+    p.action = move action
+}
 fn Pending.times(p: Pending) -> Option<u64> {
-    if p.count == 0 && p.before == 0 { return .None }
-    .Some(std.num.min(std.num.max(p.count, 1) * std.num.max(p.before, 1), MAX_COUNT))
+    let before = if p.action is .Motion(m) { m.before } else { 0 }
+    if p.count == 0 && before == 0 { return .None }
+    .Some(std.num.min(std.num.max(p.count, 1) * std.num.max(before, 1), MAX_COUNT))
 }
 fn Pending.n(p: Pending) -> u64 { p.times() ?? 1 }
 const MAX_COUNT: u64 = 1_000_000
 
+@derive(Copy) enum CommandMode { Normal, Visual, VisualLine, VisualBlock }
+@derive(Copy) enum InsertPass { First(u64), Replay }
+@derive(Copy) struct Typing {
+    /// The first typed key in `command_keys`, and where the text starts in the buffer.
+    from: u64
+    at: Option<u64> = .None
+    pass: InsertPass
+}
+@derive(Copy) struct InsertState {
+    block: Option<BlockInsertEnd> = .None
+    waits_register: bool = false
+    /// The indentation of a new line goes if nothing is typed after it.
+    auto_indented: bool = false
+    /// Each repetition of `o` or `O` starts another line.
+    opened_line: bool = false
+}
+enum TypingMode {
+    Insert(InsertState)
+    /// The letters that Backspace can restore, one stack per caret.
+    Replace(Vec<Vec<str>>)
+}
+enum Input {
+    /// Control-O can go through a Visual selection before returning to Insert.
+    Command { mode: CommandMode, resume_insert: bool }
+    Typing(Typing, TypingMode)
+}
+fn Input.normal() -> Input { .Command { mode: .Normal, resume_insert: false } }
+
 pub struct State {
-    pub mode: Mode = .Normal
+    priv input: Input = Input.normal()
     /// In the order of the text. `main` is the one that the view follows.
     pub cursors: Vec<Cursor> = [Cursor.new(0)]
     pub main: u64 = 0
@@ -122,36 +163,12 @@ pub struct State {
     priv queue: Vec<Key> = []
     /// The keys of this command for the next period.
     priv command_keys: Vec<Key> = []
-    /// Since where in `command_keys` keys were typed as text, and how often they still go in.
-    priv typed_from: u64 = 0
-    /// Where the text that is being typed starts.
-    priv typed_at: Option<u64> = .None
-    priv insert_count: u64 = 1
-    /// The keys come from a count, and are in `command_keys` already.
-    priv is_repeating_insert: bool = false
     priv count: u64 = 0
     priv register: u32 = 0
     /// The period is at work, so what it does isn't remembered again.
     priv is_dot_repeat: bool = false
-    /// The next key comes from a macro, a period or a count.
-    priv is_next_played: bool = false
-    /// So does this one.
-    priv is_played: bool = false
     /// What the command was about, for the period.
     priv repeat_selection: Option<SelectionSize> = .None
-    /// Many carets type for a block, and only the first one stays: the place where it was.
-    priv block: Option<BlockInsertEnd> = .None
-    /// Goes back to typing after one command, as Control-O asks for.
-    priv is_insert_normal: bool = false
-    /// The indentation of a new line goes if nothing is typed after it.
-    priv is_auto_indented: bool = false
-    /// It began with a new line, and so does each time that a count asks for.
-    priv has_opened_line: bool = false
-    /// Control-R waits for the name of a register.
-    priv waits_register: bool = false
-    priv keeps_place: bool = false
-    /// What Replace has typed over, for Backspace: a text for each caret.
-    priv replaced_text: Vec<Vec<str>> = []
     priv marks: Vec<(u32, u64)> = []
     /// The places before jumps, and how far back Control-O is in them.
     priv jump_list: Vec<u64> = []
@@ -162,39 +179,61 @@ pub struct State {
     priv change_index: u64 = 0
     /// What `gv` selects again.
     priv last_visual: Option<(Mode, Cursor)> = .None
-    /// What `/`, `?` or `:` opened.
-    priv command_line: Option<CommandLine> = .None
-    /// `:s` with a `c` asks about each match.
-    priv substitute_prompt: Option<ConfirmSubstitute> = .None
+    priv command_line: CommandLine = CommandLine {}
 }
 pub fn State.new() -> State { State {} }
+pub fn State.mode(s: State) -> Mode {
+    match s.input {
+        .Command { mode, .. } => match mode {
+            .Normal => .Normal, .Visual => .Visual, .VisualLine => .VisualLine, .VisualBlock => .VisualBlock
+        }
+        .Typing(_, .Insert(_)) => .Insert
+        .Typing(_, .Replace(_)) => .Replace
+    }
+}
+fn State.resumes_insert(s: State) -> bool { s.input is .Command { resume_insert: true, .. } }
+fn State.set_command_mode(mut s: State, mode: Mode) {
+    let mode: CommandMode = match mode {
+        .Normal => .Normal, .Visual => .Visual, .VisualLine => .VisualLine, .VisualBlock => .VisualBlock
+        .Insert | .Replace => return
+    }
+    s.input = .Command { mode, resume_insert: s.resumes_insert() }
+}
+/// Leaves Normal in place if this key ends typing.
+fn State.take_typing(mut s: State) -> Option<(Typing, TypingMode)> {
+    match move std.mem.replace(mut s.input, Input.normal()) {
+        .Typing(t, mode) => .Some((t, move mode))
+        .Command { mode, resume_insert } => {
+            s.input = .Command { mode, resume_insert }
+            .None
+        }
+    }
+}
 
 /// The next key of a macro, a period or a count. The owner presses them until there are none.
-fn State.next(mut s: State) -> Option<Key> {
-    let .Some(key) = s.queue.try_pop() else { return .None }
-    s.is_next_played = true
-    .Some(key)
+fn State.next(mut s: State) -> Option<KeyPress> {
+    let key = s.queue.try_pop() ?? return .None
+    .Some(.Played(key))
 }
 /// No command has begun, so what comes next is undone apart.
 fn State.is_done(s: State) -> bool {
-    s.queue.is_empty() && !s.mode.types() && !s.is_insert_normal && s.substitute_prompt is .None
+    s.queue.is_empty() && s.input is .Command { resume_insert: false, .. } && !(s.command_line.prompt is .Confirm(_))
 }
 /// Whether this key takes what is on the clipboard, so that it has to be read before.
 fn State.needs_clipboard(s: State, key: Key) -> bool {
     let .Char(c) = key else { return false }
     let names = c == '+' || c == '*'
-    if s.command_line is .Some(l) { return names && l.waits_register }
-    if s.mode.types() { return names && s.waits_register }
-    if s.pending.next_key == .Play { return names }
-    let puts = s.pending.next_key == .None || s.pending.next_key is .G | .Bracket { .. }
-    puts && (c == 'p' || c == 'P') && s.pending.operator == .None && (
-        s.pending.register == '+' || s.pending.register == '*'
-    )
+    if s.has_command_line() { return names && s.command_line.waits_register }
+    if s.input is .Typing(_, kind) { return names && kind.waits_register() }
+    let .Key(next) = s.pending.action else { return false }
+    if next == .Play { return names }
+    let puts = next is .None | .G | .Bracket { .. }
+    puts && (c == 'p' || c == 'P') && (s.pending.register == '+' || s.pending.register == '*')
 }
 /// The keys of a command that isn't whole yet, for the status bar.
 fn State.pending(s: State) -> str { s.pending.shown.clone() }
 /// Whether an operator or a letter is still to come.
-fn State.is_waiting(s: State) -> bool { s.pending.operator != .None || s.pending.next_key != .None }
+fn State.is_waiting(s: State) -> bool { !(s.pending.action is .Key(.None)) }
 /// Stops a macro, after something went wrong in it.
 fn State.stop_macro(mut s: State) { s.queue.clear() }
 fn State.queue_keys(mut s: State, keys: Vec<Key>) {
@@ -220,13 +259,17 @@ fn State.on_undo(mut s: State, b: text.Buffer, edits: Vec<text.LineEdit>, again:
     let c = Cursor.new(if to == line { std.num.min(start + col, b.line_end(to)) } else { start })
     s.cursors = [if to == line { c } else { Cursor { placement: .FirstNonblank, ..c } }]
     s.main = 0
-    s.mode = .Normal
+    // Control-O has already resumed Insert. The undo itself isn't part of the new text.
+    if s.input is .Typing(t, .Insert(insert)) {
+        s.input = .Typing(Typing { at: .None, ..t }, .Insert(insert))
+    }
     s.clamp_carets(b)
 }
 /// Puts every caret on a letter of the text as it is now, and joins those at one place.
 fn State.clamp_carets(mut s: State, b: text.Buffer) {
     let out: Vec<Cursor> = []
     let main: u64 = 0
+    let moved = false
     for i in 0..s.cursors.len() {
         let c = s.cursors[i]
         let at = s.fit(b, c.offset)
@@ -234,8 +277,9 @@ fn State.clamp_carets(mut s: State, b: text.Buffer) {
             // What follows the white space can be joined to it.
             at = s.fit(b, first_nonblank(b, b.line_of(at)))
         }
+        if at != c.offset { moved = true }
         let next = Cursor {
-            offset: at, anchor: if s.mode.is_visual() { s.fit(b, c.anchor) } else { at }, goal_column: c.goal_column
+            offset: at, anchor: if s.mode().is_visual() { s.fit(b, c.anchor) } else { at }, goal_column: c.goal_column
         }
         let n = out.len()
         if n > 0 && out[n - 1].offset == at {
@@ -245,13 +289,14 @@ fn State.clamp_carets(mut s: State, b: text.Buffer) {
         if i <= s.main { main = n }
         out.push(next)
     }
+    if moved || out.len() != s.cursors.len() { s.check_replacements(b, out, []) }
     s.cursors = move out
     s.main = main
 }
 /// The nearest place at or before `at` that a caret can have.
 fn State.fit(s: State, b: text.Buffer, at: u64) -> u64 {
     let w = TextCursor.of(b, whole(b, at))
-    if w.line_offset > 0 && w.is_end() && s.mode == .Normal && !s.is_insert_normal {
+    if w.line_offset > 0 && w.is_end() && s.input is .Command { mode: .Normal, resume_insert: false } {
         w.line_offset = before(w.words, w.words.len())
     }
     w.offset()
@@ -259,31 +304,69 @@ fn State.fit(s: State, b: text.Buffer, at: u64) -> u64 {
 
 /// The carets were moved by something else, such as the pointer: `at` is where each is, and `anchor` where its
 /// selection starts, as an editor has them.
-fn State.set_carets(mut s: State, b: text.Buffer, carets: Vec<text.Caret>, main: u64) {
-    let selects = carets.any({ c => !c.is_empty() })
-    s.command_line = .None
-    s.substitute_prompt = .None
-    if !s.mode.types() {
+fn State.set_carets(mut s: State, b: text.Buffer, carets: Vec<text.Caret>, main: u64, edits: Vec<text.LineEdit>) {
+    s.command_line = CommandLine {}
+    let command = s.input is .Command { .. }
+    if command {
+        let selects = carets.any({ c => !c.is_empty() })
         s.pending = Pending {}
         s.command_keys.clear()
         s.queue.clear()
-        s.mode = if selects { .Visual } else { .Normal }
-        s.is_insert_normal = false
+        s.input = .Command { mode: if selects { .Visual } else { .Normal }, resume_insert: false }
     }
-    s.cursors = [cursor_of(b, c, !s.mode.types()) for c in carets]
-    s.main = std.num.min(main, s.cursors.len() - 1)
-    s.clamp_carets(b)
+    let next = [cursor_of(b, c, command) for c in carets]
+    s.check_replacements(b, next, edits)
+    s.cursors = move next
+    s.accept_carets(b, main)
 }
 /// The owner typed, or moved the carets for `Effect.MoveRows`: this is where they are. The mode and the selection stay.
 fn State.set_caret_offsets(mut s: State, b: text.Buffer, places: Vec<u64>, main: u64) {
-    let keeps = s.mode.is_visual() && places.len() == s.cursors.len()
+    let keeps = s.mode().is_visual() && places.len() == s.cursors.len()
     s.cursors = [
         Cursor {
             offset: places[i], anchor: if keeps { s.cursors[i].anchor } else { places[i] }
         } for i in 0..places.len()
     ]
+    if s.input is .Typing(t, .Replace(_)) { s.input = .Typing(t, .Replace([[] for _ in s.cursors])) }
+    s.accept_carets(b, main)
+}
+priv fn State.accept_carets(mut s: State, b: text.Buffer, main: u64) {
     s.main = std.num.min(main, s.cursors.len() - 1)
     s.clamp_carets(b)
+}
+/// A save can edit the file without moving a caret or touching the letters it just typed.
+priv fn State.check_replacements(mut s: State, b: text.Buffer, next: Vec<Cursor>, edits: Vec<text.LineEdit>) {
+    if s.mode() != .Replace { return }
+    let .Some((t, .Replace(stacks))) = move s.take_typing() else { return }
+    if next.len() != stacks.len() {
+        stacks = [[] for _ in next]
+    } else {
+        for i in 0..next.len() {
+            let at = next[i].offset
+            if stacks[i].is_empty() { continue }
+            if at != s.cursors[i].offset || edited_replacements(b, at, stacks[i].len(), edits) { stacks[i].clear() }
+        }
+    }
+    s.input = .Typing(t, .Replace(move stacks))
+}
+priv fn edited_replacements(b: text.Buffer, at: u64, count: u64, edits: Vec<text.LineEdit>) -> bool {
+    if !edits.any({ e => e.offset < at }) { return false }
+    let start = TextCursor.of(b, at)
+    for _ in 0..count { if start.dec(b) == .Edge { return true } }
+    // The buffer has the last edit. Trace the letters back to where they were before the first.
+    let lo = start.offset()
+    let hi = at
+    let i = edits.len()
+    while i > 0 {
+        i -= 1
+        let e = edits[i]
+        if e.offset >= hi { continue }
+        if e.offset + e.added_bytes > lo { return true }
+        lo = lo - e.added_bytes + e.removed_bytes
+        hi = hi - e.added_bytes + e.removed_bytes
+    }
+    // A reload can keep the column even when the letters before it were deleted.
+    hi != at
 }
 priv fn cursor_of(b: text.Buffer, c: text.Caret, blocks: bool) -> Cursor {
     if !blocks || c.is_empty() { return Cursor.new(c.head) }
@@ -301,7 +384,7 @@ fn last_before(b: text.Buffer, at: u64) -> u64 {
 
 /// What to show as selected, and where the carets are drawn. A block has a selection on each of its lines.
 fn State.selections(s: State, b: text.Buffer, ctx: EditorContext) -> Vec<text.Caret> {
-    if !s.mode.is_visual() { return [text.Caret.at(c.offset) for c in s.cursors] }
+    if !s.mode().is_visual() { return [text.Caret.at(c.offset) for c in s.cursors] }
     let out: Vec<text.Caret> = []
     for c in s.cursors {
         for a in s.areas(b, ctx, c) {
@@ -323,14 +406,14 @@ fn State.selections(s: State, b: text.Buffer, ctx: EditorContext) -> Vec<text.Ca
 /// The areas that the selection of `c` has: one, or in a block one for each line.
 fn State.areas(s: State, b: text.Buffer, ctx: EditorContext, c: Cursor) -> Vec<OperatorRange> {
     let (lo, hi) = (std.num.min(c.offset, c.anchor), std.num.max(c.offset, c.anchor))
-    if s.mode == .VisualLine {
+    if s.mode() == .VisualLine {
         // The caret comes back to its column if it went up.
         let from = if s.is_dot_repeat || b.line_of(c.offset) < b.line_of(c.anchor) { lo } else {
             b.line_start(b.line_of(lo))
         }
         return [OperatorRange { lo: fold_start(b, ctx, from), hi: fold_last(b, ctx, hi), is_linewise: true }]
     }
-    if s.mode != .VisualBlock {
+    if s.mode() != .VisualBlock {
         let w = TextCursor.of(b, hi)
         // A caret at the end of a line has the line break.
         let end = if w.is_end() { std.num.min(hi + 1, b.len()) } else { w.start + after(w.words, w.line_offset) }

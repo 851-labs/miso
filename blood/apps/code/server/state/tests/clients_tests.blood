@@ -14,7 +14,7 @@ test "a request wakes only the tasks that have something to do for it" {
     let r = with_client()
     assert route(mut r, .Flush(5)) == .Client && r.clients[0].flush_id == 5
     assert route(mut r, .SetCodexExtras(true)) == .None && r.catalog.has_codex_extras
-    assert route(mut r, .UpdateHarnesses(.Check)) == .Dispatch && r.versions.check_requested
+    assert route(mut r, .UpdateHarnesses(.Check)) == .Dispatch && r.versions.check is .Requested
     assert route(mut r, .PrepareAgent(.OfChat(.new("a")))) == .Dispatch && r.jobs.requested.len() == 1
     assert route(mut r, .PrepareFolder("/f")) == .Preparation && r.folders.pending == ["/f"]
     assert route(mut r, .ListBranches("/f")) == .ChatJobs && r.chat_jobs.pending.len() == 1
@@ -158,6 +158,66 @@ test "a pending branch lookup can change folders even at capacity without anothe
     let q = r.chat_jobs.next() ?? fail std.NotFound {}
     assert q.body is .ListBranches(folder) && folder == "/new"
     assert r.chat_jobs.running_changes == 0
+}
+
+test "an agent saved after the first lookup began gets its program when discovery finishes" {
+    provide { std.sys.Clock.Test, RecordedSignals(std.sync.Shared.new_mutex<Vec<u64>>([])) } {
+        for during_lookup in [true, false] {
+            let server = std.sync.Mutex.new(with_client())
+            defer close(move server)
+            assert added_agents(server).is_empty()
+            if !during_lookup { set_added_programs(server, []) }
+            let agent = miso_code.protocol.chats.AcpAgent { id: .{ number: 0 }, title: "Test", program: "test" }
+            handle_request(server, 4, .{ request_id: .new(1), body: .ChangeAcpAgents(.Save(agent)) })
+            if during_lookup { set_added_programs(server, []) }
+            assert next_chat_job(server) is .None
+            set_harnesses(server, [], ["PATH=/tools"])
+            let (job, env) = next_chat_job(server) ?? fail std.NotFound {}
+            assert job.body is .FindAddedAgents && env == ["PATH=/tools"]
+            let saved = added_agents(server)[0].clone()
+            set_added_programs(server, [(saved.clone(), .Some("/tools/test"))])
+            finish_chat_change(server)
+            set_harnesses(server, [], env)
+            assert next_chat_job(server) is .None
+            let chat = miso_code.protocol.chats.NewChat { harness: .Acp(saved.id), folder: "/f", text: "Hi" }
+            handle_request(server, 4, .{ request_id: .new(2), body: .Start(chat) })
+            assert server.with { r => r.jobs.ready.len() == 1 && r.jobs.ready[0].program == "/tools/test" }
+        }
+    }
+}
+
+test "restoring an agent's command during discovery looks for its program again" {
+    provide { RecordedSignals(std.sync.Shared.new_mutex<Vec<u64>>([])) } {
+        let r = with_client()
+        let agent = miso_code.protocol.chats.AcpAgent { id: .{ number: 0 }, title: "Test", program: "test" }
+        assert route(mut r, .ChangeAcpAgents(.Save(agent))) == .Dispatch
+        let server = std.sync.Mutex.new(move r)
+        defer close(move server)
+        let saved = added_agents(server)[0].clone()
+        let found = HarnessDiscovery { added_programs: [(saved.clone(), .Some("/tools/test"))] }
+        set_added_programs(server, found.added_programs)
+        server.with { mut r =>
+            let changed = miso_code.protocol.chats.AcpAgent { program: "other", ..saved.clone() }
+            assert route(mut r, .ChangeAcpAgents(.Save(changed))) == .Dispatch
+            assert route(mut r, .ChangeAcpAgents(.Save(saved.clone()))) == .Dispatch
+        }
+        set_harnesses(server, [], ["PATH=/tools"], found)
+        assert next_chat_job(server) is .Some((job, _)) && job.body is .FindAddedAgents
+    }
+}
+
+test "a program missing from the terminal doesn't cause a second lookup" {
+    provide { RecordedSignals(std.sync.Shared.new_mutex<Vec<u64>>([])) } {
+        let r = with_client()
+        let agent = miso_code.protocol.chats.AcpAgent { id: .{ number: 0 }, title: "Test", program: "test" }
+        assert route(mut r, .ChangeAcpAgents(.Save(agent))) == .Dispatch
+        let server = std.sync.Mutex.new(move r)
+        defer close(move server)
+        let found = HarnessDiscovery { added_programs: [(added_agents(server)[0].clone(), .None)] }
+        set_added_programs(server, found.added_programs)
+        set_harnesses(server, [], ["PATH=/tools"], found)
+        assert next_chat_job(server) is .None
+    }
 }
 
 test "a saved agent is discovered once even when the queue fills and the sender leaves" {
